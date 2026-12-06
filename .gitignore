@@ -2,3 +2,5 @@
 /dist
 *.env
 !deploy/env.example
+.claude/
+.DS_Store

@@ -104,7 +104,7 @@ async function post(path, body, btn) {
   try {
     const r = await fetch(path, {
       method: "POST",
-      headers: { "X-Requested-With": "tam", ...(body ? { "Content-Type": "application/json" } : {}) },
+      headers: { "X-Requested-With": "fetch", ...(body ? { "Content-Type": "application/json" } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     });
     const j = await r.json().catch(() => ({}));

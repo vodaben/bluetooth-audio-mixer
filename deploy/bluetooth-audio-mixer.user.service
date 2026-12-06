@@ -1,0 +1,16 @@
+# systemd *user* unit for Ubuntu Desktop: ~/.config/systemd/user/bluetooth-audio-mixer.service
+[Unit]
+Description=Bluetooth Audio Mixer (Bluetooth mixer web control)
+Wants=pipewire.service wireplumber.service
+After=pipewire.service wireplumber.service
+
+[Service]
+Environment=BAM_STATE_FILE=%E/bluetooth-audio-mixer/state.json
+EnvironmentFile=%h/.config/bluetooth-audio-mixer/env
+ExecStart=%h/.local/bin/bluetooth-audio-mixer
+Restart=always
+RestartSec=3
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

@@ -2,6 +2,9 @@
 name = "bluetooth-audio-mixer"
 version = "0.1.0"
 edition = "2024"
+description = "Web control for a two-adapter Bluetooth audio mixer: several phones in, one speaker out, mixed by PipeWire"
+license = "MIT"
+readme = "README.md"
 
 [dependencies]
 anyhow = "1.0.105"

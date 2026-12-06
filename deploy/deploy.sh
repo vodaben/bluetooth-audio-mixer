@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Deploy the binary + systemd unit to the Proxmox host.
-#   ./deploy/deploy.sh [root@<host>] [path/to/binary]
+# Deploy the binary + systemd system unit to a Debian/Proxmox host (runs as the btaudio user).
+#   ./deploy/deploy.sh root@<host> [path/to/binary]
 set -euo pipefail
-HOST="${1:-root@<host>}"
+HOST="${1:?usage: $0 root@<host> [path/to/binary]}"
 BIN="${2:-dist/bluetooth-audio-mixer}"
-SSH=(ssh -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes)
-SCP=(scp -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes)
+# Set SSH_OPTS to pass extra options, e.g. SSH_OPTS="-i $HOME/.ssh/mykey"
+read -r -a EXTRA <<<"${SSH_OPTS:-}"
+SSH=(ssh ${EXTRA[@]+"${EXTRA[@]}"})
+SCP=(scp ${EXTRA[@]+"${EXTRA[@]}"})
 cd "$(dirname "$0")/.."
 
 "${SCP[@]}" "$BIN" "$HOST:/tmp/bluetooth-audio-mixer.new"
