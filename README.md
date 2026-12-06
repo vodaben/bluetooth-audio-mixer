@@ -59,7 +59,7 @@ There are two ways to install it. Both deploy scripts copy over SSH, generate a 
 
 ### Option A: Ubuntu Desktop, as a user service (no root at runtime)
 
-1. Copy `deploy/setup-host.sh` to the machine and run it once as root. It sets the BlueZ device class, disables the `hostname` plugin, ignores lid close, and enables linger so your user services start at boot.
+1. Copy `deploy/setup-host.sh` to the machine and run it once as root. It sets the BlueZ device class, disables the `hostname` plugin, ignores lid close, disables suspend (the login screen otherwise suspends the machine after ~20 minutes with nobody logged in), adds your user to the `audio` group and stops the login screen from starting its own WirePlumber (with nobody logged in, the login screen owns the sound card, so audio would go to *Dummy Output*), and enables linger so your user services start at boot.
 
    ```bash
    sudo bash setup-host.sh <username>

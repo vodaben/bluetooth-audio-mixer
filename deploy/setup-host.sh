@@ -59,6 +59,27 @@ HandleLidSwitchDocked=ignore
 LOGIND
 echo "✓ lid close ignored (takes effect after reboot)"
 
+# Never sleep. The login screen suspends the machine after ~20 min idle when nobody is
+# logged in, which stops the mixer (and networking) until someone wakes it.
+systemctl mask --quiet sleep.target suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+echo "✓ suspend and hibernate disabled"
+
+# With nobody logged in, the login screen owns the seat, so only its user gets the sound card
+# and the mixer's PipeWire falls back to "Dummy Output". The audio group gives access anyway.
+usermod -aG audio "$USER_NAME"
+echo "✓ $USER_NAME added to the audio group (takes effect after a reboot)"
+
+# The login screen also runs its own WirePlumber (as gdm-greeter on Ubuntu 26.04, gdm before).
+# It would hold the sound card and register with BlueZ alongside ours, so don't start it there.
+mkdir -p /etc/systemd/user/wireplumber.service.d
+cat > /etc/systemd/user/wireplumber.service.d/50-bluetooth-audio-mixer.conf <<'WP'
+# Installed by bluetooth-audio-mixer: no session manager for the login screen's own PipeWire.
+[Unit]
+ConditionUser=!gdm
+ConditionUser=!gdm-greeter
+WP
+echo "✓ login screen won't start WirePlumber (it has no sound; takes effect after a reboot)"
+
 # Start the user's services (PipeWire + the mixer) at boot, even before anyone logs in.
 loginctl enable-linger "$USER_NAME"
 echo "✓ linger enabled for $USER_NAME"

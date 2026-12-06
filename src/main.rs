@@ -43,8 +43,9 @@ struct Config {
     listen: SocketAddr,
     user: String,
     pass: String,
-    phone_addr: Address,
-    speaker_addr: Address,
+    /// Defaults from the env file; a choice saved from the web UI overrides them.
+    phone_addr: Option<Address>,
+    speaker_addr: Option<Address>,
     state_file: PathBuf,
     window_secs: u64,
     scan_secs: u64,
@@ -55,8 +56,8 @@ impl Config {
         fn var(k: &str) -> Option<String> {
             std::env::var(k).ok().filter(|v| !v.trim().is_empty())
         }
-        fn addr(k: &str) -> Result<Address> {
-            var(k).ok_or_else(|| anyhow!("{k} is required"))?.parse().with_context(|| format!("{k} is not a MAC address"))
+        fn addr(k: &str) -> Result<Option<Address>> {
+            var(k).map(|v| v.parse().with_context(|| format!("{k} is not a MAC address"))).transpose()
         }
         Ok(Self {
             listen: var("BAM_LISTEN").unwrap_or_else(|| "0.0.0.0:8090".into()).parse().context("BAM_LISTEN")?,
@@ -85,6 +86,11 @@ struct Persisted {
     /// Name of the output (speaker-side) adapter, as the speaker sees it.
     #[serde(default)]
     output_name: Option<String>,
+    /// Adapters chosen in the web UI (MACs); override BAM_PHONE_ADAPTER / BAM_SPEAKER_ADAPTER.
+    #[serde(default)]
+    phone_adapter: Option<String>,
+    #[serde(default)]
+    speaker_adapter: Option<String>,
 }
 
 #[derive(Default)]
@@ -112,6 +118,7 @@ struct PairCode {
 
 struct App {
     cfg: Config,
+    session: Session,
     phone: Adapter,
     speaker: Adapter,
     persisted: Mutex<Persisted>,
@@ -623,6 +630,69 @@ async fn adapter_info(a: &Adapter, role: &str) -> Value {
     })
 }
 
+/// Every adapter bluetoothd knows, and which ones the mixer uses.
+async fn api_adapters(State(app): State<Arc<App>>) -> ApiResult {
+    let (phone, speaker) = (app.phone.name().to_string(), app.speaker.name().to_string());
+    let mut list = Vec::new();
+    for name in app.session.adapter_names().await? {
+        if let Ok(a) = app.session.adapter(&name) {
+            let role = if name == phone { "Phones" } else if name == speaker { "Output" } else { "Unused" };
+            list.push(adapter_info(&a, role).await);
+        }
+    }
+    let p = app.persisted.lock().await;
+    Ok(Json(json!({
+        "adapters": list,
+        "phone": app.phone.address().await.map(|a| a.to_string()).unwrap_or_default(),
+        "speaker": app.speaker.address().await.map(|a| a.to_string()).unwrap_or_default(),
+        "saved": p.phone_adapter.is_some() || p.speaker_adapter.is_some(),
+        "env": {
+            "phone": app.cfg.phone_addr.map(|a| a.to_string()),
+            "speaker": app.cfg.speaker_addr.map(|a| a.to_string()),
+        },
+    })))
+}
+
+#[derive(Deserialize)]
+struct AdaptersBody {
+    /// MACs; both null clears the saved choice and goes back to the env file.
+    phone: Option<String>,
+    speaker: Option<String>,
+}
+/// Save the adapter choice and restart: systemd brings the service back on the new adapters.
+async fn api_adapters_set(State(app): State<Arc<App>>, Json(b): Json<AdaptersBody>) -> ApiResult {
+    let (phone, speaker) = match (b.phone, b.speaker) {
+        (None, None) => {
+            if app.cfg.phone_addr.is_none() || app.cfg.speaker_addr.is_none() {
+                return Err(anyhow!("the env file doesn't name both adapters, so there is nothing to go back to").into());
+            }
+            (None, None)
+        }
+        (Some(p), Some(s)) => {
+            let (pa, sa) = (parse_addr(&p)?, parse_addr(&s)?);
+            if pa == sa {
+                return Err(anyhow!("choose two different adapters").into());
+            }
+            find_adapter(&app.session, pa).await.context("phone adapter")?;
+            find_adapter(&app.session, sa).await.context("speaker adapter")?;
+            (Some(pa.to_string()), Some(sa.to_string()))
+        }
+        _ => return Err(anyhow!("choose both adapters").into()),
+    };
+    {
+        let mut p = app.persisted.lock().await;
+        p.phone_adapter = phone;
+        p.speaker_adapter = speaker;
+    }
+    app.save().await;
+    info!("adapter choice changed; restarting");
+    tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(500)).await; // let the response go out first
+        std::process::exit(0); // Restart=always brings us back
+    });
+    Ok(Json(json!({ "ok": true, "restarting": true })))
+}
+
 async fn api_system(State(app): State<Arc<App>>) -> ApiResult {
     let os = read_trim("/etc/os-release".into()).await.and_then(|t| {
         t.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).map(|v| v.trim_matches('"').to_string())
@@ -894,21 +964,37 @@ async fn find_adapter(session: &Session, addr: Address) -> Result<Adapter> {
     Err(anyhow!("no Bluetooth adapter with address {addr}"))
 }
 
+/// The adapter saved from the web UI if it is present, else the one from the env file.
+async fn pick_adapter(session: &Session, role: &str, saved: Option<&str>, env: Option<Address>, env_key: &str) -> Result<Adapter> {
+    if let Some(addr) = saved.and_then(|s| s.parse::<Address>().ok()) {
+        match find_adapter(session, addr).await {
+            Ok(a) => return Ok(a),
+            Err(e) => warn!("saved {role} adapter: {e:#}; falling back to {env_key}"),
+        }
+    }
+    let addr = env.ok_or_else(|| anyhow!("no {role} adapter: set {env_key} or choose one in the web UI"))?;
+    find_adapter(session, addr).await.with_context(|| format!("{role} adapter ({env_key})"))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_target(false).with_ansi(false).without_time().init(); // journald adds timestamps
     let cfg = Config::from_env()?;
 
     let session = Session::new().await.context("connecting to bluetoothd")?;
-    let phone = find_adapter(&session, cfg.phone_addr).await.context("phone adapter")?;
-    let speaker = find_adapter(&session, cfg.speaker_addr).await.context("speaker adapter")?;
-    info!("phone adapter {} ({}), speaker adapter {} ({})", phone.name(), cfg.phone_addr, speaker.name(), cfg.speaker_addr);
-
     let persisted: Persisted = tokio::fs::read(&cfg.state_file)
         .await
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
+
+    let phone = pick_adapter(&session, "phone", persisted.phone_adapter.as_deref(), cfg.phone_addr, "BAM_PHONE_ADAPTER").await?;
+    let speaker =
+        pick_adapter(&session, "speaker", persisted.speaker_adapter.as_deref(), cfg.speaker_addr, "BAM_SPEAKER_ADAPTER").await?;
+    if phone.name() == speaker.name() {
+        return Err(anyhow!("the phone and speaker adapters must be different (both are {})", phone.name()));
+    }
+    info!("phone adapter {}, speaker adapter {}", phone.name(), speaker.name());
 
     for a in [&phone, &speaker] {
         a.set_powered(true).await.ok();
@@ -923,7 +1009,7 @@ async fn main() -> Result<()> {
     }
 
     let listen = cfg.listen;
-    let app = Arc::new(App { cfg, phone, speaker, persisted: Mutex::new(persisted), rt: Mutex::new(Runtime::default()), started: Instant::now() });
+    let app = Arc::new(App { cfg, session: session.clone(), phone, speaker, persisted: Mutex::new(persisted), rt: Mutex::new(Runtime::default()), started: Instant::now() });
     let _agent = register_agent(&session, &app).await.context("registering pairing agent")?;
     tokio::spawn(background(app.clone()));
 
@@ -936,6 +1022,7 @@ async fn main() -> Result<()> {
         .route("/api/scan/stop", post(api_scan_stop))
         .route("/api/name", post(api_name))
         .route("/api/system", get(api_system))
+        .route("/api/adapters", get(api_adapters).post(api_adapters_set))
         .route("/api/output/clear", post(api_output_clear))
         .route("/api/speaker/{addr}/{action}", post(api_speaker))
         .route("/api/phone/{addr}/{action}", post(api_phone))

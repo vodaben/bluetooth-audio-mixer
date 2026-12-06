@@ -65,6 +65,9 @@
   .kv:first-child { border-top: 0; }
   .kv dt { color: var(--muted); } .kv dd { margin: 0; overflow-wrap: anywhere; }
   .kv h3 { grid-column: 1 / -1; margin: 0 0 2px; font-size: 14px; font-weight: 620; }
+  select { font: inherit; font-size: 13.5px; flex: 1; min-width: 0; padding: 5px 8px; border: 1px solid var(--line);
+           border-radius: 8px; background: var(--card); color: var(--text); }
+  .pick { display: grid; grid-template-columns: max-content 1fr; gap: 8px 12px; align-items: center; margin: 4px 0 10px; }
   .err { color: var(--bad); font-size: 12.5px; margin-top: 6px; }
 </style>
 </head>
@@ -121,6 +124,26 @@
   </div>
   </details>
 
+  <details class="card" id="card-advanced">
+    <summary><h2>⚙️ Advanced</h2><span class="sum" id="sum-advanced"></span></summary>
+    <div class="body">
+      <div class="sub">Which Bluetooth adapter faces the phones and which faces the speaker. Saving restarts the mixer;
+        phones and the speaker reconnect after a few seconds. A speaker paired on the old output adapter has to be paired again.</div>
+      <form id="adapterform">
+        <div class="pick">
+          <label class="meta" for="ad-phone">Phones adapter</label><select id="ad-phone"></select>
+          <label class="meta" for="ad-speaker">Output adapter</label><select id="ad-speaker"></select>
+        </div>
+        <div class="bar">
+          <button class="primary" type="submit">Save &amp; restart</button>
+          <button type="button" id="ad-swap">Swap</button>
+          <button type="button" id="ad-default" title="Use BAM_PHONE_ADAPTER / BAM_SPEAKER_ADAPTER from the env file">Use env file</button>
+          <span class="meta" id="ad-note"></span>
+        </div>
+      </form>
+    </div>
+  </details>
+
   <details class="card" id="card-system">
     <summary><h2>🖥️ System</h2><span class="sum" id="sum-system"></span></summary>
     <div class="body"><div id="system"><div class="empty">Loading…</div></div></div>
@@ -167,7 +190,7 @@ function render(s) {
   const pa = s.phone_adapter, sa = s.speaker_adapter;
   $("chips").innerHTML =
     `<span class="chip">Phones: <b>${esc(pa.alias)}</b> · ${esc(pa.hci)} ${pa.powered ? "" : "⚠️ off"}</span>` +
-    `<span class="chip">Output: <b>${esc(sa.hci)}</b> ${sa.powered ? "" : "⚠️ off"}</span>`;
+    `<span class="chip">Output: <b>${esc(sa.alias)}</b> · ${esc(sa.hci)} ${sa.powered ? "" : "⚠️ off"}</span>`;
 
   // Output
   const out = s.speakers.find((d) => d.is_output);
@@ -346,6 +369,60 @@ async function loadSystem() {
 }
 $("card-system").addEventListener("toggle", loadSystem);
 
+// Advanced: adapter choice
+let adapters = null;
+async function loadAdapters() {
+  if (!$("card-advanced").open) return;
+  try {
+    const r = await fetch("/api/adapters", { cache: "no-store" });
+    if (!r.ok) throw new Error(r.statusText);
+    adapters = await r.json();
+    const opt = (a, cur) => {
+      const hw = (a.hardware && a.hardware.product) || "";
+      return `<option value="${esc(a.address)}"${a.address === cur ? " selected" : ""}>${esc([a.hci, a.address, hw, a.alias].filter(Boolean).join(" · "))}</option>`;
+    };
+    for (const [id, cur] of [["ad-phone", adapters.phone], ["ad-speaker", adapters.speaker]]) {
+      if (document.activeElement !== $(id)) $(id).innerHTML = adapters.adapters.map((a) => opt(a, cur)).join("");
+    }
+    const n = adapters.adapters.length;
+    $("ad-note").textContent = n < 2 ? "Only one adapter found — the mixer needs two." : adapters.saved ? "Saved in the web UI (overrides the env file)" : "From the env file";
+    $("ad-default").hidden = !adapters.saved || !adapters.env.phone || !adapters.env.speaker;
+    $("sum-advanced").textContent = `${n} adapter${n === 1 ? "" : "s"}`;
+  } catch (e) { $("ad-note").textContent = e.message; }
+}
+$("card-advanced").addEventListener("toggle", loadAdapters);
+
+async function waitForRestart() {
+  toast("Restarting the mixer…", "info");
+  await new Promise((r) => setTimeout(r, 2500));
+  for (let i = 0; i < 30; i++) {
+    try { if ((await fetch("/api/state", { cache: "no-store" })).ok) return location.reload(); } catch {}
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  toast("The mixer didn't come back — check the service log");
+}
+async function saveAdapters(body, btn) {
+  try { await post("/api/adapters", body, btn); } catch { return; }
+  waitForRestart();
+}
+$("adapterform").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const phone = $("ad-phone").value, speaker = $("ad-speaker").value;
+  if (!phone || !speaker) return toast("Choose both adapters");
+  if (phone === speaker) return toast("Choose two different adapters");
+  if (adapters && phone === adapters.phone && speaker === adapters.speaker) return toast("Nothing changed", "info");
+  if (!confirm("Restart the mixer on these adapters?")) return;
+  saveAdapters({ phone, speaker }, e.submitter);
+});
+$("ad-swap").addEventListener("click", () => {
+  const p = $("ad-phone").value;
+  $("ad-phone").value = $("ad-speaker").value; $("ad-speaker").value = p;
+});
+$("ad-default").addEventListener("click", (e) => {
+  if (!confirm("Go back to the adapters in the env file and restart?")) return;
+  saveAdapters({ phone: null, speaker: null }, e.target);
+});
+
 // Remember which cards are open across reloads
 const CARDS = [...document.querySelectorAll("details.card")];
 let saved = {};
@@ -360,6 +437,7 @@ for (const d of CARDS) {
 
 refresh();
 loadSystem();
+loadAdapters();
 </script>
 </body>
 </html>
