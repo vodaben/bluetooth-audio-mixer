@@ -10,7 +10,9 @@ SSH=(ssh ${EXTRA[@]+"${EXTRA[@]}"})
 SCP=(scp ${EXTRA[@]+"${EXTRA[@]}"})
 cd "$(dirname "$0")/.."
 
-"${SSH[@]}" "$HOST" 'mkdir -p ~/.local/bin ~/.config/systemd/user ~/.config/bluetooth-audio-mixer'
+"${SSH[@]}" "$HOST" 'mkdir -p ~/.local/bin ~/.config/systemd/user ~/.config/bluetooth-audio-mixer ~/.config/pipewire/pipewire.conf.d ~/.config/wireplumber/wireplumber.conf.d'
+"${SCP[@]}" deploy/user-config/10-lowlatency.conf "$HOST:.config/pipewire/pipewire.conf.d/10-lowlatency.conf.new"
+"${SCP[@]}" deploy/user-config/51-bt-mixer.conf "$HOST:.config/wireplumber/wireplumber.conf.d/51-bt-mixer.conf.new"
 "${SCP[@]}" "$BIN" "$HOST:.local/bin/bluetooth-audio-mixer.new"
 "${SCP[@]}" deploy/bluetooth-audio-mixer.user.service "$HOST:.config/systemd/user/bluetooth-audio-mixer.service"
 "${SCP[@]}" deploy/env.example "$HOST:.config/bluetooth-audio-mixer/env.example"
@@ -25,6 +27,15 @@ if [ ! -f "$ENV" ]; then
   echo "Generated a password: see BAM_PASS in $ENV"
 fi
 chmod 0600 "$ENV"
+# Audio config: restart PipeWire/WirePlumber only if it changed (it briefly drops Bluetooth audio).
+AUDIO_CHANGED=
+for f in ~/.config/pipewire/pipewire.conf.d/10-lowlatency.conf ~/.config/wireplumber/wireplumber.conf.d/51-bt-mixer.conf; do
+  if cmp -s "$f.new" "$f"; then rm -f "$f.new"; else mv -f "$f.new" "$f"; AUDIO_CHANGED=1; fi
+done
+if [ -n "$AUDIO_CHANGED" ]; then
+  echo "Audio config changed: restarting PipeWire and WirePlumber"
+  systemctl --user restart pipewire wireplumber
+fi
 systemctl --user daemon-reload
 systemctl --user enable bluetooth-audio-mixer >/dev/null 2>&1
 systemctl --user restart bluetooth-audio-mixer

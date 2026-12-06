@@ -124,6 +124,19 @@
   </div>
   </details>
 
+  <details class="card" id="card-mic" open>
+    <summary><h2>🎙️ Microphone</h2><span class="sum" id="sum-mic"></span></summary>
+    <div class="body">
+    <div class="sub">Phones send calls here as a hands-free kit. The caller hears the mic chosen below.</div>
+    <div id="callbox"></div>
+    <div class="pick">
+      <label class="meta" for="callmic">Mic for calls</label><select id="callmic"></select>
+    </div>
+    <div class="meta" id="callmic-note"></div>
+    <div id="mics"></div>
+  </div>
+  </details>
+
   <details class="card" id="card-advanced">
     <summary><h2>⚙️ Advanced</h2><span class="sum" id="sum-advanced"></span></summary>
     <div class="body">
@@ -278,12 +291,57 @@ function render(s) {
   // One-line status shown in each card header (handy when the card is collapsed)
   const nConn = s.phones.filter((d) => d.connected).length;
   $("sum-output").textContent = out ? `${out.alias || out.name || out.addr} · ${out.connected ? "connected" : "not connected"}` : "not set";
-  $("sum-phones").textContent = `${nConn} connected · ${s.phones.length} paired` + (w > 0 ? ` · pairing ${w}s` : "");
+  $("sum-phones").textContent = `${nConn} connected · ${s.phones.length} paired` + (w > 0 ? ` · pairing ${w}s` : "") + (s.call ? " · 📞 in a call" : "");
   $("sum-find").textContent = sc > 0 ? `scanning ${sc}s` : "";
+  renderMic(s);
   $("sum-mixer").textContent = s.mixer.streams.length ? `${s.mixer.streams.length} streaming` : "idle";
 
   if (s.last_error) toast(s.last_error), post_clear_error();
 }
+const MIC_KIND = { speaker: "the output speaker's mic", pc: "the PC's mic", chosen: "the chosen mic" };
+function renderMic(s) {
+  const srcs = s.mixer.sources || [];
+  const pcMics = srcs.filter((n) => !n.name.startsWith("bluez_"));
+  const byName = (name) => srcs.find((n) => n.name === name);
+
+  // Call in progress
+  const c = s.call;
+  if (c) {
+    const m = c.mic_node && byName(c.mic_node);
+    $("callbox").innerHTML = c.mic === "none"
+      ? `<div class="pin" style="border-color: var(--bad)"><b>📞 In a call with ${esc(c.name || c.phone)}</b><div class="err">No microphone available — the caller can't hear you.</div></div>`
+      : `<div class="pin"><b>📞 In a call with ${esc(c.name || c.phone)}</b><div class="meta">Using ${esc(MIC_KIND[c.mic] || "a mic")}${m ? `: ${esc(m.desc)}` : ""}</div></div>`;
+  } else $("callbox").innerHTML = "";
+
+  // Preference
+  const sel = $("callmic");
+  if (document.activeElement !== sel) {
+    const opts = [["auto", "Auto — the output speaker's mic if it has one, else the PC's"], ["pc", "The PC's mic"]]
+      .concat(pcMics.map((n) => [n.name, n.desc]));
+    if (!opts.some(([v]) => v === s.call_mic)) opts.push([s.call_mic, `${s.call_mic} (not available)`]);
+    sel.innerHTML = opts.map(([v, l]) => `<option value="${esc(v)}"${v === s.call_mic ? " selected" : ""}>${esc(l)}</option>`).join("");
+  }
+  const out = s.speakers.find((d) => d.is_output);
+  $("callmic-note").textContent = s.call_mic !== "auto" ? "Applies from the next call."
+    : !out ? "No output speaker set, so calls use the PC's mic."
+    : s.speaker_has_mic ? `${out.alias || out.name} has a mic: calls switch it to its headset profile (lower quality for everyone while the call lasts).`
+    : `${out.alias || out.name} ${out.connected ? "has no mic" : "isn't connected"}, so calls use the PC's mic.`;
+
+  // Mic levels
+  if (!dragging) {
+    $("mics").innerHTML = srcs.length
+      ? srcs.map((n) => `<div class="row" style="display:block"><div class="name">${esc(n.desc)}${n.is_default ? '<span class="badge out">in use</span>' : ""}${n.name.startsWith("bluez_") ? '<span class="badge">Bluetooth</span>' : ""}</div>
+          <div class="vol"><input type="range" min="0" max="100" value="${Math.round((n.volume ?? 0) * 100)}" data-vol="${n.id}">
+          <span class="pct" id="pct-${n.id}">${Math.round((n.volume ?? 0) * 100)}%</span>
+          <button data-act="node/${n.id}/mute">${n.muted ? "🔇 Unmute" : "Mute"}</button></div></div>`).join("")
+      : `<div class="empty">No microphones found. If nobody is logged in to the PC, run <b>setup-host.sh</b> so the mixer can use the sound card.</div>`;
+  }
+  $("sum-mic").textContent = c ? `📞 ${c.mic === "none" ? "no mic!" : MIC_KIND[c.mic] || ""}` : `${srcs.length} mic${srcs.length === 1 ? "" : "s"} · ${s.call_mic === "auto" ? "auto" : s.call_mic === "pc" ? "PC mic" : "chosen mic"}`;
+}
+$("callmic").addEventListener("change", (e) => {
+  post("/api/call-mic", { mic: e.target.value }, null).then(() => toast("Mic for calls saved", "info")).catch(() => {});
+  e.target.blur();
+});
 function post_clear_error() { /* errors are shown once; the server keeps only the latest */ }
 
 async function refresh() {
