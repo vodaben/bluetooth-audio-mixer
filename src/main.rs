@@ -1,0 +1,705 @@
+//! Bluetooth Audio Mixer — web control for a two-adapter Bluetooth mixer.
+//!
+//! * Phone adapter  (e.g. AX210): phones pair here and stream A2DP in.
+//! * Speaker adapter (e.g. UB500): connects out to one Bluetooth speaker.
+//! * PipeWire mixes every phone stream into the speaker.
+//!
+//! This service replaces `bt-agent` (pairing agent) and `bt-speaker` (keepalive).
+
+use std::{
+    net::SocketAddr,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use anyhow::{anyhow, Context, Result};
+use axum::{
+    extract::{Path, Request, State},
+    http::{header, Method, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use bluer::{
+    agent::{Agent, AgentHandle, AuthorizeService, ReqError, ReqResult, RequestAuthorization, RequestConfirmation},
+    Adapter, Address, DiscoveryFilter, DiscoveryTransport, Session, Uuid,
+};
+use futures::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::{process::Command, sync::Mutex, task::JoinHandle};
+use tracing::{error, info, warn};
+
+const INDEX_HTML: &str = include_str!("../static/index.html");
+const A2DP_SINK: Uuid = Uuid::from_u128(0x0000110b_0000_1000_8000_00805f9b34fb);
+const CSRF_HEADER: &str = "x-requested-with";
+
+// ───────────────────────────── config ─────────────────────────────
+
+struct Config {
+    listen: SocketAddr,
+    user: String,
+    pass: String,
+    phone_addr: Address,
+    speaker_addr: Address,
+    state_file: PathBuf,
+    window_secs: u64,
+    scan_secs: u64,
+}
+
+impl Config {
+    fn from_env() -> Result<Self> {
+        fn var(k: &str) -> Option<String> {
+            std::env::var(k).ok().filter(|v| !v.trim().is_empty())
+        }
+        fn addr(k: &str) -> Result<Address> {
+            var(k).ok_or_else(|| anyhow!("{k} is required"))?.parse().with_context(|| format!("{k} is not a MAC address"))
+        }
+        Ok(Self {
+            listen: var("BAM_LISTEN").unwrap_or_else(|| "0.0.0.0:8090".into()).parse().context("BAM_LISTEN")?,
+            user: var("BAM_USER").unwrap_or_else(|| "admin".into()),
+            pass: var("BAM_PASS").ok_or_else(|| anyhow!("BAM_PASS is required"))?,
+            phone_addr: addr("BAM_PHONE_ADAPTER")?,
+            speaker_addr: addr("BAM_SPEAKER_ADAPTER")?,
+            state_file: var("BAM_STATE_FILE")
+                .unwrap_or_else(|| "/var/lib/bluetooth-audio-mixer/state.json".into())
+                .into(),
+            window_secs: var("BAM_PAIR_WINDOW_SECS").and_then(|v| v.parse().ok()).unwrap_or(120),
+            scan_secs: var("BAM_SCAN_SECS").and_then(|v| v.parse().ok()).unwrap_or(30),
+        })
+    }
+}
+
+// ───────────────────────────── state ─────────────────────────────
+
+#[derive(Default, Serialize, Deserialize, Clone)]
+struct Persisted {
+    /// MAC of the speaker the mixer should keep connected to.
+    output: Option<String>,
+}
+
+#[derive(Default)]
+struct Runtime {
+    window_until: Option<Instant>,
+    window_task: Option<JoinHandle<()>>,
+    scan_until: Option<Instant>,
+    scan_task: Option<JoinHandle<()>>,
+    /// Set while a manual speaker operation runs, so the keepalive stays out of the way.
+    busy: bool,
+    last_error: Option<String>,
+}
+
+struct App {
+    cfg: Config,
+    phone: Adapter,
+    speaker: Adapter,
+    persisted: Mutex<Persisted>,
+    rt: Mutex<Runtime>,
+}
+
+impl App {
+    async fn save(&self) {
+        let p = self.persisted.lock().await.clone();
+        if let Err(e) = tokio::fs::write(&self.cfg.state_file, serde_json::to_vec_pretty(&p).unwrap()).await {
+            warn!("could not save state to {:?}: {e}", self.cfg.state_file);
+        }
+    }
+
+    async fn output(&self) -> Option<Address> {
+        self.persisted.lock().await.output.as_deref().and_then(|s| s.parse().ok())
+    }
+
+    async fn window_open(&self) -> bool {
+        matches!(self.rt.lock().await.window_until, Some(t) if t > Instant::now())
+    }
+
+    // ── pairing window (phone side) ──
+
+    async fn open_window(self: &Arc<Self>) -> Result<()> {
+        self.phone.set_pairable(true).await?;
+        self.phone.set_discoverable(true).await?;
+        let until = Instant::now() + Duration::from_secs(self.cfg.window_secs);
+        let mut rt = self.rt.lock().await;
+        rt.window_until = Some(until);
+        if let Some(t) = rt.window_task.take() {
+            t.abort();
+        }
+        let app = self.clone();
+        rt.window_task = Some(tokio::spawn(async move {
+            tokio::time::sleep_until(until.into()).await;
+            if let Err(e) = app.finish_window().await {
+                warn!("closing pairing window: {e}");
+            }
+        }));
+        info!("pairing window open for {}s", self.cfg.window_secs);
+        Ok(())
+    }
+
+    async fn finish_window(&self) -> Result<()> {
+        self.rt.lock().await.window_until = None;
+        self.phone.set_discoverable(false).await?;
+        info!("pairing window closed");
+        Ok(())
+    }
+
+    async fn close_window(&self) -> Result<()> {
+        let task = self.rt.lock().await.window_task.take();
+        if let Some(t) = task {
+            t.abort();
+        }
+        self.finish_window().await
+    }
+
+    // ── speaker discovery ──
+
+    async fn start_scan(self: &Arc<Self>) -> Result<()> {
+        self.stop_scan().await;
+        self.speaker
+            .set_discovery_filter(DiscoveryFilter { transport: DiscoveryTransport::BrEdr, ..Default::default() })
+            .await?;
+        let stream = self.speaker.discover_devices().await?;
+        let until = Instant::now() + Duration::from_secs(self.cfg.scan_secs);
+        let app = self.clone();
+        let task = tokio::spawn(async move {
+            let mut stream = Box::pin(stream);
+            let _ = tokio::time::timeout_at(until.into(), async { while stream.next().await.is_some() {} }).await;
+            drop(stream); // dropping the stream ends discovery
+            app.rt.lock().await.scan_until = None;
+        });
+        let mut rt = self.rt.lock().await;
+        rt.scan_until = Some(until);
+        rt.scan_task = Some(task);
+        info!("speaker scan started for {}s", self.cfg.scan_secs);
+        Ok(())
+    }
+
+    async fn stop_scan(&self) {
+        let mut rt = self.rt.lock().await;
+        if let Some(t) = rt.scan_task.take() {
+            t.abort();
+        }
+        rt.scan_until = None;
+    }
+
+    // ── agent decisions ──
+
+    fn adapter_by_name(&self, name: &str) -> Option<&Adapter> {
+        [&self.phone, &self.speaker].into_iter().find(|a| a.name() == name)
+    }
+
+    async fn allow_pairing(&self, adapter: &str, device: Address) -> ReqResult<()> {
+        let ok = if adapter == self.speaker.name() {
+            true // outgoing pairing we started from the UI
+        } else if adapter == self.phone.name() {
+            self.window_open().await
+        } else {
+            false
+        };
+        if ok {
+            info!("pairing accepted: {device} on {adapter}");
+            Ok(())
+        } else {
+            warn!("pairing rejected (window closed): {device} on {adapter}");
+            Err(ReqError::Rejected)
+        }
+    }
+
+    async fn allow_service(&self, adapter: &str, device: Address) -> ReqResult<()> {
+        let trusted = match self.adapter_by_name(adapter).and_then(|a| a.device(device).ok()) {
+            Some(d) => d.is_trusted().await.unwrap_or(false),
+            None => false,
+        };
+        if trusted || (adapter == self.phone.name() && self.window_open().await) {
+            Ok(())
+        } else {
+            warn!("service authorization rejected: {device} on {adapter}");
+            Err(ReqError::Rejected)
+        }
+    }
+
+    // ── speaker operations ──
+
+    async fn speaker_op(&self, addr: Address, action: &str) -> Result<()> {
+        self.rt.lock().await.busy = true;
+        let r = self.speaker_op_inner(addr, action).await;
+        let mut rt = self.rt.lock().await;
+        rt.busy = false;
+        rt.last_error = r.as_ref().err().map(|e| format!("{action} {addr}: {e:#}"));
+        r
+    }
+
+    async fn speaker_op_inner(&self, addr: Address, action: &str) -> Result<()> {
+        let dev = self.speaker.device(addr)?;
+        let t = |s| Duration::from_secs(s);
+        match action {
+            "pair" => {
+                self.stop_scan().await; // inquiry and paging fight each other
+                tokio::time::timeout(t(40), dev.pair()).await.context("pairing timed out")??;
+                dev.set_trusted(true).await?;
+            }
+            "connect" => {
+                tokio::time::timeout(t(25), dev.connect()).await.context("connect timed out")??;
+            }
+            "disconnect" => dev.disconnect().await?,
+            "remove" => {
+                if self.output().await == Some(addr) {
+                    self.persisted.lock().await.output = None;
+                    self.save().await;
+                }
+                self.speaker.remove_device(addr).await?;
+            }
+            "output" => {
+                self.stop_scan().await;
+                if !dev.is_paired().await.unwrap_or(false) {
+                    tokio::time::timeout(t(40), dev.pair()).await.context("pairing timed out")??;
+                }
+                dev.set_trusted(true).await?;
+                self.persisted.lock().await.output = Some(addr.to_string());
+                self.save().await;
+                if !dev.is_connected().await.unwrap_or(false) {
+                    tokio::time::timeout(t(25), dev.connect()).await.context("connect timed out")??;
+                }
+                tokio::time::sleep(t(2)).await;
+                let _ = ensure_default_sink(addr).await;
+            }
+            other => return Err(anyhow!("unknown action {other}")),
+        }
+        Ok(())
+    }
+
+    async fn phone_op(&self, addr: Address, action: &str) -> Result<()> {
+        let dev = self.phone.device(addr)?;
+        match action {
+            "disconnect" => dev.disconnect().await?,
+            "trust" => dev.set_trusted(true).await?,
+            "remove" => self.phone.remove_device(addr).await?,
+            other => return Err(anyhow!("unknown action {other}")),
+        }
+        Ok(())
+    }
+}
+
+// ───────────────────────────── background ─────────────────────────────
+
+async fn background(app: Arc<App>) {
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let mut n: u64 = 0;
+    loop {
+        tick.tick().await;
+        n += 1;
+
+        // An adapter that vanished (unplugged, renumbered) leaves stale handles: restart cleanly.
+        if app.phone.address().await.is_err() || app.speaker.address().await.is_err() {
+            error!("a Bluetooth adapter disappeared; exiting so systemd restarts us");
+            std::process::exit(1);
+        }
+
+        // Trust phones that paired during the window, so they reconnect on their own later.
+        if app.window_open().await {
+            if let Ok(addrs) = app.phone.device_addresses().await {
+                for a in addrs {
+                    if let Ok(d) = app.phone.device(a) {
+                        if d.is_paired().await.unwrap_or(false) && !d.is_trusted().await.unwrap_or(true) {
+                            info!("trusting newly paired phone {a}");
+                            let _ = d.set_trusted(true).await;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Keepalive for the output speaker, every 10 s.
+        if n.is_multiple_of(2) {
+            let (busy, scanning) = {
+                let rt = app.rt.lock().await;
+                (rt.busy, rt.scan_until.is_some())
+            };
+            if busy || scanning {
+                continue;
+            }
+            if let Some(addr) = app.output().await {
+                if let Ok(d) = app.speaker.device(addr) {
+                    if d.is_paired().await.unwrap_or(false) {
+                        if !d.is_connected().await.unwrap_or(true) {
+                            match tokio::time::timeout(Duration::from_secs(15), d.connect()).await {
+                                Ok(Ok(())) => info!("reconnected output {addr}"),
+                                Ok(Err(e)) => warn!("reconnect {addr}: {e}"),
+                                Err(_) => warn!("reconnect {addr}: timed out"),
+                            }
+                        } else if let Err(e) = ensure_default_sink(addr).await {
+                            warn!("default sink: {e:#}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn register_agent(session: &Session, app: &Arc<App>) -> Result<AgentHandle> {
+    let (a1, a2, a3) = (app.clone(), app.clone(), app.clone());
+    let agent = Agent {
+        request_default: true,
+        request_confirmation: Some(Box::new(move |req: RequestConfirmation| {
+            let app = a1.clone();
+            Box::pin(async move { app.allow_pairing(&req.adapter, req.device).await })
+        })),
+        request_authorization: Some(Box::new(move |req: RequestAuthorization| {
+            let app = a2.clone();
+            Box::pin(async move { app.allow_pairing(&req.adapter, req.device).await })
+        })),
+        authorize_service: Some(Box::new(move |req: AuthorizeService| {
+            let app = a3.clone();
+            Box::pin(async move { app.allow_service(&req.adapter, req.device).await })
+        })),
+        ..Default::default()
+    };
+    Ok(session.register_agent(agent).await?)
+}
+
+// ───────────────────────────── PipeWire ─────────────────────────────
+
+#[derive(Serialize, Clone)]
+struct Node {
+    id: u64,
+    name: String,
+    desc: String,
+    class: String,
+    codec: Option<String>,
+    volume: Option<f64>,
+    muted: bool,
+    is_default: bool,
+}
+
+#[derive(Serialize, Default)]
+struct Mixer {
+    sinks: Vec<Node>,
+    streams: Vec<Node>,
+}
+
+async fn run(cmd: &str, args: &[&str]) -> Result<Vec<u8>> {
+    let out = Command::new(cmd).args(args).output().await.with_context(|| format!("running {cmd}"))?;
+    if !out.status.success() {
+        return Err(anyhow!("{cmd} failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(out.stdout)
+}
+
+fn mac_key(addr: Address) -> String {
+    addr.to_string().replace(':', "_")
+}
+
+async fn pw_mixer() -> Result<Mixer> {
+    let dump: Value = serde_json::from_slice(&run("pw-dump", &[]).await?).context("parsing pw-dump")?;
+    let objs = dump.as_array().cloned().unwrap_or_default();
+
+    let mut default_sink = None;
+    for o in &objs {
+        if o["type"] == "PipeWire:Interface:Metadata" && o["props"]["metadata.name"] == "default" {
+            for m in o["metadata"].as_array().into_iter().flatten() {
+                if m["key"] == "default.audio.sink" {
+                    let v = &m["value"];
+                    let parsed: Value = match v.as_str() {
+                        Some(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+                        None => v.clone(),
+                    };
+                    default_sink = parsed["name"].as_str().map(str::to_owned);
+                }
+            }
+        }
+    }
+
+    let mut mixer = Mixer::default();
+    for o in &objs {
+        if o["type"] != "PipeWire:Interface:Node" {
+            continue;
+        }
+        let props = &o["info"]["props"];
+        let class = props["media.class"].as_str().unwrap_or_default().to_owned();
+        let is_sink = class == "Audio/Sink";
+        let is_stream = class.starts_with("Stream/Output/Audio");
+        if !is_sink && !is_stream {
+            continue;
+        }
+        let name = props["node.name"].as_str().unwrap_or_default().to_owned();
+        let p = &o["info"]["params"]["Props"][0];
+        let volume = p["channelVolumes"].as_array().filter(|v| !v.is_empty()).map(|v| {
+            let avg = v.iter().filter_map(Value::as_f64).sum::<f64>() / v.len() as f64;
+            (avg.cbrt() * 100.0).round() / 100.0 // PipeWire stores cubic volume; show it like wpctl
+        });
+        let node = Node {
+            id: o["id"].as_u64().unwrap_or_default(),
+            desc: props["node.description"]
+                .as_str()
+                .or(props["media.name"].as_str())
+                .or(props["application.name"].as_str())
+                .unwrap_or(&name)
+                .to_owned(),
+            is_default: default_sink.as_deref() == Some(name.as_str()),
+            codec: props["api.bluez5.codec"].as_str().map(str::to_owned),
+            muted: p["mute"].as_bool().unwrap_or(false),
+            volume,
+            class,
+            name,
+        };
+        if is_sink { mixer.sinks.push(node) } else { mixer.streams.push(node) }
+    }
+    Ok(mixer)
+}
+
+async fn ensure_default_sink(addr: Address) -> Result<()> {
+    let prefix = format!("bluez_output.{}", mac_key(addr));
+    let mixer = pw_mixer().await?;
+    if let Some(n) = mixer.sinks.iter().find(|n| n.name.starts_with(&prefix)) {
+        if !n.is_default {
+            run("wpctl", &["set-default", &n.id.to_string()]).await?;
+            info!("default sink -> {} ({})", n.desc, n.id);
+        }
+    }
+    Ok(())
+}
+
+// ───────────────────────────── HTTP ─────────────────────────────
+
+struct ApiError(anyhow::Error);
+impl<E: Into<anyhow::Error>> From<E> for ApiError {
+    fn from(e: E) -> Self {
+        Self(e.into())
+    }
+}
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (StatusCode::BAD_REQUEST, Json(json!({ "error": format!("{:#}", self.0) }))).into_response()
+    }
+}
+type ApiResult<T = Json<Value>> = std::result::Result<T, ApiError>;
+
+fn ok() -> ApiResult {
+    Ok(Json(json!({ "ok": true })))
+}
+
+fn parse_addr(s: &str) -> Result<Address> {
+    s.parse().map_err(|_| anyhow!("bad address {s}"))
+}
+
+#[derive(Serialize)]
+struct Dev {
+    addr: String,
+    name: Option<String>,
+    alias: String,
+    paired: bool,
+    trusted: bool,
+    connected: bool,
+    rssi: Option<i16>,
+    audio: bool,
+    is_output: bool,
+}
+
+async fn list_devices(adapter: &Adapter, output: Option<Address>) -> Vec<Dev> {
+    let mut v = Vec::new();
+    for a in adapter.device_addresses().await.unwrap_or_default() {
+        let Ok(d) = adapter.device(a) else { continue };
+        let class = d.class().await.ok().flatten().unwrap_or(0);
+        let has_sink = d.uuids().await.ok().flatten().map(|u| u.contains(&A2DP_SINK)).unwrap_or(false);
+        v.push(Dev {
+            addr: a.to_string(),
+            name: d.name().await.ok().flatten(),
+            alias: d.alias().await.unwrap_or_default(),
+            paired: d.is_paired().await.unwrap_or(false),
+            trusted: d.is_trusted().await.unwrap_or(false),
+            connected: d.is_connected().await.unwrap_or(false),
+            rssi: d.rssi().await.ok().flatten(),
+            audio: (class >> 8) & 0x1f == 0x04 || has_sink,
+            is_output: output == Some(a),
+        });
+    }
+    v
+}
+
+async fn adapter_json(a: &Adapter) -> Value {
+    json!({
+        "hci": a.name(),
+        "address": a.address().await.map(|x| x.to_string()).unwrap_or_default(),
+        "alias": a.alias().await.unwrap_or_default(),
+        "powered": a.is_powered().await.unwrap_or(false),
+        "discoverable": a.is_discoverable().await.unwrap_or(false),
+    })
+}
+
+fn remaining(t: Option<Instant>) -> u64 {
+    t.map(|t| t.saturating_duration_since(Instant::now()).as_secs()).unwrap_or(0)
+}
+
+async fn api_state(State(app): State<Arc<App>>) -> ApiResult {
+    let output = app.output().await;
+    let (window, scan, busy, last_error) = {
+        let rt = app.rt.lock().await;
+        (remaining(rt.window_until), remaining(rt.scan_until), rt.busy, rt.last_error.clone())
+    };
+
+    let phones: Vec<Dev> = list_devices(&app.phone, None).await.into_iter().filter(|d| d.paired).collect();
+    let mut speakers: Vec<Dev> = list_devices(&app.speaker, output)
+        .await
+        .into_iter()
+        .filter(|d| d.paired || d.is_output || (scan > 0 && d.name.is_some()) || (d.audio && d.name.is_some()))
+        .collect();
+    speakers.sort_by_key(|d| (!d.is_output, !d.paired, !d.audio, -(d.rssi.unwrap_or(-127) as i32)));
+
+    let (mixer, mixer_error) = match pw_mixer().await {
+        Ok(m) => (m, None),
+        Err(e) => (Mixer::default(), Some(format!("{e:#}"))),
+    };
+
+    Ok(Json(json!({
+        "phone_adapter": adapter_json(&app.phone).await,
+        "speaker_adapter": adapter_json(&app.speaker).await,
+        "pair_window_remaining": window,
+        "scan_remaining": scan,
+        "busy": busy,
+        "last_error": last_error,
+        "output": output.map(|a| a.to_string()),
+        "phones": phones,
+        "speakers": speakers,
+        "mixer": mixer,
+        "mixer_error": mixer_error,
+    })))
+}
+
+async fn api_window_open(State(app): State<Arc<App>>) -> ApiResult {
+    app.open_window().await?;
+    ok()
+}
+async fn api_window_close(State(app): State<Arc<App>>) -> ApiResult {
+    app.close_window().await?;
+    ok()
+}
+async fn api_scan(State(app): State<Arc<App>>) -> ApiResult {
+    app.start_scan().await?;
+    ok()
+}
+async fn api_scan_stop(State(app): State<Arc<App>>) -> ApiResult {
+    app.stop_scan().await;
+    ok()
+}
+async fn api_output_clear(State(app): State<Arc<App>>) -> ApiResult {
+    app.persisted.lock().await.output = None;
+    app.save().await;
+    ok()
+}
+async fn api_speaker(State(app): State<Arc<App>>, Path((addr, action)): Path<(String, String)>) -> ApiResult {
+    app.speaker_op(parse_addr(&addr)?, &action).await?;
+    ok()
+}
+async fn api_phone(State(app): State<Arc<App>>, Path((addr, action)): Path<(String, String)>) -> ApiResult {
+    app.phone_op(parse_addr(&addr)?, &action).await?;
+    ok()
+}
+
+#[derive(Deserialize)]
+struct VolumeBody {
+    volume: f64,
+}
+async fn api_volume(Path(id): Path<u64>, Json(b): Json<VolumeBody>) -> ApiResult {
+    let v = b.volume.clamp(0.0, 1.0);
+    run("wpctl", &["set-volume", &id.to_string(), &format!("{v:.2}")]).await?;
+    ok()
+}
+async fn api_mute(Path(id): Path<u64>) -> ApiResult {
+    run("wpctl", &["set-mute", &id.to_string(), "toggle"]).await?;
+    ok()
+}
+async fn api_default(Path(id): Path<u64>) -> ApiResult {
+    run("wpctl", &["set-default", &id.to_string()]).await?;
+    ok()
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+async fn auth(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
+    let expected = format!("{}:{}", app.cfg.user, app.cfg.pass);
+    let authed = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Basic "))
+        .and_then(|b| B64.decode(b.trim()).ok())
+        .map(|b| ct_eq(&b, expected.as_bytes()))
+        .unwrap_or(false);
+    if !authed {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Basic realm=\"Bluetooth Audio Mixer\", charset=\"UTF-8\"")],
+            "authentication required",
+        )
+            .into_response();
+    }
+    // Block cross-site form posts: browsers can't add a custom header without a CORS preflight.
+    if req.method() != Method::GET && req.headers().get(CSRF_HEADER).is_none() {
+        return (StatusCode::FORBIDDEN, "missing X-Requested-With").into_response();
+    }
+    next.run(req).await
+}
+
+async fn find_adapter(session: &Session, addr: Address) -> Result<Adapter> {
+    for name in session.adapter_names().await? {
+        let a = session.adapter(&name)?;
+        if a.address().await? == addr {
+            return Ok(a);
+        }
+    }
+    Err(anyhow!("no Bluetooth adapter with address {addr}"))
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt().with_target(false).with_ansi(false).without_time().init(); // journald adds timestamps
+    let cfg = Config::from_env()?;
+
+    let session = Session::new().await.context("connecting to bluetoothd")?;
+    let phone = find_adapter(&session, cfg.phone_addr).await.context("phone adapter")?;
+    let speaker = find_adapter(&session, cfg.speaker_addr).await.context("speaker adapter")?;
+    info!("phone adapter {} ({}), speaker adapter {} ({})", phone.name(), cfg.phone_addr, speaker.name(), cfg.speaker_addr);
+
+    let persisted: Persisted = tokio::fs::read(&cfg.state_file)
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+
+    for a in [&phone, &speaker] {
+        a.set_powered(true).await.ok();
+        a.set_discoverable(false).await.ok(); // the pairing window turns it on when asked
+    }
+    phone.set_pairable(true).await.ok();
+
+    let listen = cfg.listen;
+    let app = Arc::new(App { cfg, phone, speaker, persisted: Mutex::new(persisted), rt: Mutex::new(Runtime::default()) });
+    let _agent = register_agent(&session, &app).await.context("registering pairing agent")?;
+    tokio::spawn(background(app.clone()));
+
+    let api = Router::new()
+        .route("/", get(|| async { Html(INDEX_HTML) }))
+        .route("/api/state", get(api_state))
+        .route("/api/pair-window", post(api_window_open))
+        .route("/api/pair-window/close", post(api_window_close))
+        .route("/api/scan", post(api_scan))
+        .route("/api/scan/stop", post(api_scan_stop))
+        .route("/api/output/clear", post(api_output_clear))
+        .route("/api/speaker/{addr}/{action}", post(api_speaker))
+        .route("/api/phone/{addr}/{action}", post(api_phone))
+        .route("/api/node/{id}/volume", post(api_volume))
+        .route("/api/node/{id}/mute", post(api_mute))
+        .route("/api/node/{id}/default", post(api_default))
+        .layer(middleware::from_fn_with_state(app.clone(), auth))
+        .with_state(app);
+
+    let listener = tokio::net::TcpListener::bind(listen).await.with_context(|| format!("binding {listen}"))?;
+    info!("listening on http://{listen}");
+    axum::serve(listener, api).await?;
+    Ok(())
+}

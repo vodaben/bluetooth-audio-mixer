@@ -1,0 +1,23 @@
+[Unit]
+Description=Bluetooth Audio Mixer (Bluetooth mixer web control)
+Requires=bluetooth.service
+After=bluetooth.service network-online.target
+Wants=network-online.target
+
+[Service]
+User=btaudio
+Group=btaudio
+EnvironmentFile=/etc/bluetooth-audio-mixer/env
+# PipeWire session of the btaudio user (UID filled in by deploy.sh)
+Environment=XDG_RUNTIME_DIR=/run/user/@UID@
+ExecStart=/usr/local/bin/bluetooth-audio-mixer
+Restart=always
+RestartSec=3
+StateDirectory=bluetooth-audio-mixer
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
