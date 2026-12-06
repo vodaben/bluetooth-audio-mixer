@@ -90,6 +90,9 @@ struct Runtime {
     /// Set while a manual speaker operation runs, so the keepalive stays out of the way.
     busy: bool,
     last_error: Option<String>,
+    /// Keepalive backoff: consecutive reconnect failures and when to try next.
+    reconnect_failures: u32,
+    next_reconnect: Option<Instant>,
 }
 
 struct App {
@@ -241,6 +244,7 @@ impl App {
                 dev.set_trusted(true).await?;
             }
             "connect" => {
+                self.reset_backoff().await;
                 tokio::time::timeout(t(25), dev.connect()).await.context("connect timed out")??;
             }
             "disconnect" => dev.disconnect().await?,
@@ -253,6 +257,19 @@ impl App {
             }
             "output" => {
                 self.stop_scan().await;
+                self.reset_backoff().await;
+                // Free the speaker adapter: only one output should hold it.
+                for other in self.speaker.device_addresses().await.unwrap_or_default() {
+                    if other == addr {
+                        continue;
+                    }
+                    if let Ok(o) = self.speaker.device(other) {
+                        if o.is_connected().await.unwrap_or(false) {
+                            info!("disconnecting {other} to make room for new output {addr}");
+                            let _ = o.disconnect().await;
+                        }
+                    }
+                }
                 if !dev.is_paired().await.unwrap_or(false) {
                     tokio::time::timeout(t(40), dev.pair()).await.context("pairing timed out")??;
                 }
@@ -268,6 +285,12 @@ impl App {
             other => return Err(anyhow!("unknown action {other}")),
         }
         Ok(())
+    }
+
+    async fn reset_backoff(&self) {
+        let mut rt = self.rt.lock().await;
+        rt.reconnect_failures = 0;
+        rt.next_reconnect = None;
     }
 
     async fn phone_op(&self, addr: Address, action: &str) -> Result<()> {
@@ -313,9 +336,9 @@ async fn background(app: Arc<App>) {
 
         // Keepalive for the output speaker, every 10 s.
         if n.is_multiple_of(2) {
-            let (busy, scanning) = {
+            let (busy, scanning, wait) = {
                 let rt = app.rt.lock().await;
-                (rt.busy, rt.scan_until.is_some())
+                (rt.busy, rt.scan_until.is_some(), matches!(rt.next_reconnect, Some(t) if t > Instant::now()))
             };
             if busy || scanning {
                 continue;
@@ -324,13 +347,37 @@ async fn background(app: Arc<App>) {
                 if let Ok(d) = app.speaker.device(addr) {
                     if d.is_paired().await.unwrap_or(false) {
                         if !d.is_connected().await.unwrap_or(true) {
-                            match tokio::time::timeout(Duration::from_secs(15), d.connect()).await {
-                                Ok(Ok(())) => info!("reconnected output {addr}"),
-                                Ok(Err(e)) => warn!("reconnect {addr}: {e}"),
-                                Err(_) => warn!("reconnect {addr}: timed out"),
+                            if wait {
+                                continue;
                             }
-                        } else if let Err(e) = ensure_default_sink(addr).await {
-                            warn!("default sink: {e:#}");
+                            let result = match tokio::time::timeout(Duration::from_secs(15), d.connect()).await {
+                                Ok(Ok(())) => Ok(()),
+                                Ok(Err(e)) => Err(e.to_string()),
+                                Err(_) => Err("timed out".to_string()),
+                            };
+                            let mut rt = app.rt.lock().await;
+                            match result {
+                                Ok(()) => {
+                                    info!("reconnected output {addr}");
+                                    rt.reconnect_failures = 0;
+                                    rt.next_reconnect = None;
+                                }
+                                Err(e) => {
+                                    rt.reconnect_failures += 1;
+                                    let secs = (10u64 << rt.reconnect_failures.min(4)).min(120);
+                                    rt.next_reconnect = Some(Instant::now() + Duration::from_secs(secs));
+                                    warn!("reconnect {addr} failed ({e}); attempt {} — next try in {secs}s", rt.reconnect_failures);
+                                }
+                            }
+                        } else {
+                            {
+                                let mut rt = app.rt.lock().await;
+                                rt.reconnect_failures = 0;
+                                rt.next_reconnect = None;
+                            }
+                            if let Err(e) = ensure_default_sink(addr).await {
+                                warn!("default sink: {e:#}");
+                            }
                         }
                     }
                 }
@@ -535,9 +582,16 @@ fn remaining(t: Option<Instant>) -> u64 {
 
 async fn api_state(State(app): State<Arc<App>>) -> ApiResult {
     let output = app.output().await;
-    let (window, scan, busy, last_error) = {
+    let (window, scan, busy, last_error, failures, retry_in) = {
         let rt = app.rt.lock().await;
-        (remaining(rt.window_until), remaining(rt.scan_until), rt.busy, rt.last_error.clone())
+        (
+            remaining(rt.window_until),
+            remaining(rt.scan_until),
+            rt.busy,
+            rt.last_error.clone(),
+            rt.reconnect_failures,
+            remaining(rt.next_reconnect),
+        )
     };
 
     let phones: Vec<Dev> = list_devices(&app.phone, None).await.into_iter().filter(|d| d.paired).collect();
@@ -561,6 +615,8 @@ async fn api_state(State(app): State<Arc<App>>) -> ApiResult {
         "busy": busy,
         "last_error": last_error,
         "output": output.map(|a| a.to_string()),
+        "reconnect_failures": failures,
+        "reconnect_in": retry_in,
         "phones": phones,
         "speakers": speakers,
         "mixer": mixer,
