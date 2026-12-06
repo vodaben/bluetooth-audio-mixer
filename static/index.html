@@ -61,6 +61,10 @@
                      border-radius: 8px; background: transparent; color: var(--text); }
   .pin { margin: 8px 0; padding: 12px; border: 1px solid var(--accent); border-radius: 10px; background: var(--chip); text-align: center; }
   .pin .code { font-size: 32px; font-weight: 700; letter-spacing: .18em; font-variant-numeric: tabular-nums; }
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 3px 14px; font-size: 13.5px; padding: 8px 0; border-top: 1px solid var(--line); }
+  .kv:first-child { border-top: 0; }
+  .kv dt { color: var(--muted); } .kv dd { margin: 0; overflow-wrap: anywhere; }
+  .kv h3 { grid-column: 1 / -1; margin: 0 0 2px; font-size: 14px; font-weight: 620; }
   .err { color: var(--bad); font-size: 12.5px; margin-top: 6px; }
 </style>
 </head>
@@ -75,6 +79,12 @@
     <div class="body">
     <div class="sub">Connected through the speaker adapter. Reconnects automatically.</div>
     <div id="output"></div>
+    <form class="bar nameform" data-adapter="output" style="margin-top: 10px">
+      <label class="meta" for="name-output">Adapter name</label>
+      <input type="text" id="name-output" maxlength="64" placeholder="Name the speaker sees" autocomplete="off">
+      <button class="primary" type="submit">Save</button>
+      <button type="button" class="namereset" title="Use the host's name">Reset</button>
+    </form>
   </div>
   </details>
 
@@ -84,11 +94,11 @@
     <div class="sub">Phones pair with the phone adapter and stream into the mixer.</div>
     <div class="bar" id="windowbar"></div>
     <div id="pinbox"></div>
-    <form class="bar" id="nameform">
-      <label class="meta" for="name">Discoverable name</label>
-      <input type="text" id="name" maxlength="64" placeholder="Name phones see" autocomplete="off">
+    <form class="bar nameform" data-adapter="phone">
+      <label class="meta" for="name-phone">Discoverable name</label>
+      <input type="text" id="name-phone" maxlength="64" placeholder="Name phones see" autocomplete="off">
       <button class="primary" type="submit">Save</button>
-      <button type="button" id="namereset" title="Use the host's name">Reset</button>
+      <button type="button" class="namereset" title="Use the host's name">Reset</button>
     </form>
     <div id="phones"></div>
   </div>
@@ -109,6 +119,11 @@
     <div class="sub">Each phone is its own channel. The output's volume is the master.</div>
     <div id="mixer"></div>
   </div>
+  </details>
+
+  <details class="card" id="card-system">
+    <summary><h2>🖥️ System</h2><span class="sum" id="sum-system"></span></summary>
+    <div class="body"><div id="system"><div class="empty">Loading…</div></div></div>
   </details>
 </main>
 <div id="toast"></div>
@@ -182,8 +197,10 @@ function render(s) {
     : "";
 
   // Discoverable name: don't clobber what's being typed
-  const nameInput = $("name");
-  if (document.activeElement !== nameInput) nameInput.value = pa.alias;
+  for (const [id, a] of [["name-phone", pa], ["name-output", sa]]) {
+    const input = $(id);
+    if (document.activeElement !== input) input.value = a.alias;
+  }
 
   // Phones
   const streaming = new Set(s.mixer.streams.map((n) => n.name));
@@ -269,15 +286,18 @@ document.addEventListener("click", (e) => {
   post("/api/" + act, null, b).catch(() => {});
 });
 
-$("nameform").addEventListener("submit", (e) => {
-  e.preventDefault();
-  const name = $("name").value.trim();
-  if (!name) return toast("Enter a name, or press Reset to use the host's name");
-  post("/api/name", { name }, e.submitter).then(() => { $("name").blur(); toast("Name saved", "info"); }).catch(() => {});
-});
-$("namereset").addEventListener("click", (e) => {
-  post("/api/name", { name: "" }, e.target).then(() => { $("name").blur(); toast("Name reset", "info"); }).catch(() => {});
-});
+for (const form of document.querySelectorAll("form.nameform")) {
+  const adapter = form.dataset.adapter, input = form.querySelector("input");
+  const save = (name, btn, msg) =>
+    post("/api/name", { name, adapter }, btn).then(() => { input.blur(); toast(msg, "info"); }).catch(() => {});
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const name = input.value.trim();
+    if (!name) return toast("Enter a name, or press Reset to use the host's name");
+    save(name, e.submitter, "Name saved");
+  });
+  form.querySelector(".namereset").addEventListener("click", (e) => save("", e.target, "Name reset"));
+}
 
 let volTimer = null;
 document.addEventListener("input", (e) => {
@@ -289,6 +309,42 @@ document.addEventListener("input", (e) => {
   volTimer = setTimeout(() => post(`/api/node/${r.dataset.vol}/volume`, { volume: r.value / 100 }).catch(() => {}), 120);
 });
 document.addEventListener("change", (e) => { if (e.target.closest("input[data-vol]")) setTimeout(() => (dragging = false), 400); });
+
+// System info: fetched on its own, only while the card is open
+const dur = (s) => s == null ? "—" : s >= 86400 ? `${Math.floor(s / 86400)}d ${Math.floor(s % 86400 / 3600)}h`
+  : s >= 3600 ? `${Math.floor(s / 3600)}h ${Math.floor(s % 3600 / 60)}m` : `${Math.floor(s / 60)}m ${s % 60}s`;
+const yn = (b) => b ? "yes" : "no";
+function kv(title, pairs) {
+  return `<dl class="kv"><h3>${esc(title)}</h3>` +
+    pairs.filter(([, v]) => v != null && v !== "").map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("") + `</dl>`;
+}
+let sysTimer = null;
+async function loadSystem() {
+  clearTimeout(sysTimer);
+  if (!$("card-system").open) return;
+  try {
+    const r = await fetch("/api/system", { cache: "no-store" });
+    if (!r.ok) throw new Error(r.statusText);
+    const y = await r.json();
+    let html = y.adapters.map((a) => {
+      const hw = a.hardware || {};
+      return kv(`${a.role} adapter — ${a.hci}`, [
+        ["Address", a.address], ["Name", a.alias], ["Hardware", [hw.manufacturer, hw.product].filter(Boolean).join(" ") || null],
+        ["USB ID", hw.usb_id], ["Driver", hw.driver], ["Class", a.class],
+        ["State", [a.powered ? "powered" : "⚠️ off", a.discoverable && "discoverable", a.pairable && "pairable", a.discovering && "scanning"].filter(Boolean).join(", ")],
+        ["Devices", `${a.connected} connected · ${a.paired} paired`],
+        ["Profiles", a.profiles.join(", ") || "none"],
+      ]);
+    }).join("");
+    html += kv("Software", [["Mixer", `v${y.app.version} · up ${dur(y.app.uptime)}`], ["BlueZ", y.software.bluez],
+      ["PipeWire", y.software.pipewire], ["WirePlumber", y.software.wireplumber]]);
+    html += kv("Host", [["Hostname", y.host.hostname], ["OS", y.host.os], ["Kernel", y.host.kernel], ["Uptime", dur(y.host.uptime)]]);
+    $("system").innerHTML = html;
+    $("sum-system").textContent = [y.host.hostname, y.software.bluez && `BlueZ ${y.software.bluez}`].filter(Boolean).join(" · ");
+  } catch (e) { $("system").innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+  sysTimer = setTimeout(loadSystem, 10000);
+}
+$("card-system").addEventListener("toggle", loadSystem);
 
 // Remember which cards are open across reloads
 const CARDS = [...document.querySelectorAll("details.card")];
@@ -303,6 +359,7 @@ for (const d of CARDS) {
 }
 
 refresh();
+loadSystem();
 </script>
 </body>
 </html>

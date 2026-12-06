@@ -82,6 +82,9 @@ struct Persisted {
     /// Discoverable name of the phone adapter. None leaves whatever bluetoothd has.
     #[serde(default)]
     name: Option<String>,
+    /// Name of the output (speaker-side) adapter, as the speaker sees it.
+    #[serde(default)]
+    output_name: Option<String>,
 }
 
 #[derive(Default)]
@@ -113,6 +116,7 @@ struct App {
     speaker: Adapter,
     persisted: Mutex<Persisted>,
     rt: Mutex<Runtime>,
+    started: Instant,
 }
 
 impl App {
@@ -526,6 +530,121 @@ async fn ensure_default_sink(addr: Address) -> Result<()> {
     Ok(())
 }
 
+// ───────────────────────────── system info ─────────────────────────────
+
+/// Audio-related Bluetooth profiles, by 16-bit UUID.
+fn profile_name(uuid: &str) -> Option<&'static str> {
+    let short = uuid.strip_suffix("-0000-1000-8000-00805f9b34fb")?.strip_prefix("0000")?;
+    Some(match short {
+        "110a" => "A2DP source",
+        "110b" => "A2DP sink",
+        "110c" => "AVRCP target",
+        "110e" => "AVRCP controller",
+        "1108" => "HSP headset",
+        "1112" => "HSP gateway",
+        "111e" => "HFP hands-free",
+        "111f" => "HFP gateway",
+        "184e" => "LE Audio (ASCS)",
+        "1850" => "LE Audio (PACS)",
+        _ => return None,
+    })
+}
+
+async fn read_trim(path: String) -> Option<String> {
+    tokio::fs::read_to_string(path).await.ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Version from a `--version` line such as "Linked with libpipewire 1.6.2" or "bluetoothctl: 5.85".
+async fn version_of(cmd: &str) -> Option<String> {
+    let out = run(cmd, &["--version"]).await.ok()?;
+    let text = String::from_utf8_lossy(&out);
+    text.lines().rev().find(|l| !l.trim().is_empty())?.split_whitespace().last().map(str::to_owned)
+}
+
+/// Adapter hardware from sysfs: driver, USB id and product name.
+async fn adapter_hardware(hci: &str) -> Value {
+    let base = format!("/sys/class/bluetooth/{hci}/device");
+    let driver = tokio::fs::read_link(format!("{base}/driver"))
+        .await
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+    let vid = read_trim(format!("{base}/../idVendor")).await;
+    let pid = read_trim(format!("{base}/../idProduct")).await;
+    // Some adapters (notably Intel) have no USB product string; name the common ones.
+    let known = match (vid.as_deref(), pid.as_deref()) {
+        (Some("8087"), Some("0029")) => Some("Intel AX200"),
+        (Some("8087"), Some("0026")) => Some("Intel AX201"),
+        (Some("8087"), Some("0032")) => Some("Intel AX210/AX211"),
+        (Some("8087"), Some("0033")) => Some("Intel AX211"),
+        (Some("8087"), Some("0036")) => Some("Intel BE200"),
+        _ => None,
+    };
+    let product = read_trim(format!("{base}/../product")).await.or(known.map(str::to_owned));
+    json!({
+        "product": product,
+        "manufacturer": read_trim(format!("{base}/../manufacturer")).await,
+        "usb_id": vid.zip(pid).map(|(v, p)| format!("{v}:{p}")),
+        "driver": driver,
+    })
+}
+
+async fn adapter_info(a: &Adapter, role: &str) -> Value {
+    let mut profiles: Vec<&str> = a
+        .uuids()
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|u| profile_name(&u.to_string()))
+        .collect();
+    profiles.sort_unstable();
+    let (mut paired, mut connected) = (0, 0);
+    for addr in a.device_addresses().await.unwrap_or_default() {
+        if let Ok(d) = a.device(addr) {
+            paired += d.is_paired().await.unwrap_or(false) as u32;
+            connected += d.is_connected().await.unwrap_or(false) as u32;
+        }
+    }
+    json!({
+        "role": role,
+        "hci": a.name(),
+        "address": a.address().await.map(|x| x.to_string()).unwrap_or_default(),
+        "alias": a.alias().await.unwrap_or_default(),
+        "class": a.class().await.ok().map(|c| format!("0x{c:06x}")),
+        "powered": a.is_powered().await.unwrap_or(false),
+        "discoverable": a.is_discoverable().await.unwrap_or(false),
+        "pairable": a.is_pairable().await.unwrap_or(false),
+        "discovering": a.is_discovering().await.unwrap_or(false),
+        "profiles": profiles,
+        "paired": paired,
+        "connected": connected,
+        "hardware": adapter_hardware(a.name()).await,
+    })
+}
+
+async fn api_system(State(app): State<Arc<App>>) -> ApiResult {
+    let os = read_trim("/etc/os-release".into()).await.and_then(|t| {
+        t.lines().find_map(|l| l.strip_prefix("PRETTY_NAME=")).map(|v| v.trim_matches('"').to_string())
+    });
+    let uptime = read_trim("/proc/uptime".into())
+        .await
+        .and_then(|t| t.split_whitespace().next()?.parse::<f64>().ok())
+        .map(|s| s as u64);
+    let (bluez, pipewire, wireplumber) = tokio::join!(version_of("bluetoothctl"), version_of("pipewire"), version_of("wireplumber"));
+    Ok(Json(json!({
+        "app": { "version": env!("CARGO_PKG_VERSION"), "uptime": app.started.elapsed().as_secs() },
+        "host": {
+            "hostname": read_trim("/proc/sys/kernel/hostname".into()).await,
+            "os": os,
+            "kernel": read_trim("/proc/sys/kernel/osrelease".into()).await,
+            "uptime": uptime,
+        },
+        "software": { "bluez": bluez, "pipewire": pipewire, "wireplumber": wireplumber },
+        "adapters": [adapter_info(&app.phone, "Phones").await, adapter_info(&app.speaker, "Output").await],
+    })))
+}
+
 // ───────────────────────────── HTTP ─────────────────────────────
 
 struct ApiError(anyhow::Error);
@@ -676,9 +795,18 @@ async fn api_scan_stop(State(app): State<Arc<App>>) -> ApiResult {
 #[derive(Deserialize)]
 struct NameBody {
     name: String,
+    /// "phone" (default) or "output".
+    #[serde(default)]
+    adapter: Option<String>,
 }
-/// Set the name phones see when they scan. An empty name resets it to the host's name.
+/// Set an adapter's Bluetooth name: the phone side's is what phones see when they scan,
+/// the output side's is what the speaker sees. An empty name resets it to the host's name.
 async fn api_name(State(app): State<Arc<App>>, Json(b): Json<NameBody>) -> ApiResult {
+    let output = match b.adapter.as_deref() {
+        None | Some("phone") => false,
+        Some("output") => true,
+        Some(other) => return Err(anyhow!("unknown adapter {other}").into()),
+    };
     let name = b.name.trim().to_string();
     if name.len() > 248 {
         return Err(anyhow!("name is too long (max 248 bytes)").into());
@@ -686,8 +814,12 @@ async fn api_name(State(app): State<Arc<App>>, Json(b): Json<NameBody>) -> ApiRe
     if name.chars().any(|c| c.is_control()) {
         return Err(anyhow!("name contains control characters").into());
     }
-    app.phone.set_alias(name.clone()).await?;
-    app.persisted.lock().await.name = (!name.is_empty()).then_some(name);
+    let adapter = if output { &app.speaker } else { &app.phone };
+    adapter.set_alias(name.clone()).await?;
+    let saved = (!name.is_empty()).then_some(name);
+    let mut p = app.persisted.lock().await;
+    if output { p.output_name = saved } else { p.name = saved }
+    drop(p);
     app.save().await;
     ok()
 }
@@ -786,9 +918,12 @@ async fn main() -> Result<()> {
     if let Some(name) = &persisted.name {
         phone.set_alias(name.clone()).await.ok();
     }
+    if let Some(name) = &persisted.output_name {
+        speaker.set_alias(name.clone()).await.ok();
+    }
 
     let listen = cfg.listen;
-    let app = Arc::new(App { cfg, phone, speaker, persisted: Mutex::new(persisted), rt: Mutex::new(Runtime::default()) });
+    let app = Arc::new(App { cfg, phone, speaker, persisted: Mutex::new(persisted), rt: Mutex::new(Runtime::default()), started: Instant::now() });
     let _agent = register_agent(&session, &app).await.context("registering pairing agent")?;
     tokio::spawn(background(app.clone()));
 
@@ -800,6 +935,7 @@ async fn main() -> Result<()> {
         .route("/api/scan", post(api_scan))
         .route("/api/scan/stop", post(api_scan_stop))
         .route("/api/name", post(api_name))
+        .route("/api/system", get(api_system))
         .route("/api/output/clear", post(api_output_clear))
         .route("/api/speaker/{addr}/{action}", post(api_speaker))
         .route("/api/phone/{addr}/{action}", post(api_phone))
