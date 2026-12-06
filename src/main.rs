@@ -79,6 +79,9 @@ impl Config {
 struct Persisted {
     /// MAC of the speaker the mixer should keep connected to.
     output: Option<String>,
+    /// Discoverable name of the phone adapter. None leaves whatever bluetoothd has.
+    #[serde(default)]
+    name: Option<String>,
 }
 
 #[derive(Default)]
@@ -93,6 +96,15 @@ struct Runtime {
     /// Keepalive backoff: consecutive reconnect failures and when to try next.
     reconnect_failures: u32,
     next_reconnect: Option<Instant>,
+    /// Numeric-comparison code of the pairing in progress, so the UI can show it.
+    passkey: Option<PairCode>,
+}
+
+struct PairCode {
+    adapter: String,
+    device: Address,
+    code: u32,
+    until: Instant,
 }
 
 struct App {
@@ -193,7 +205,7 @@ impl App {
         [&self.phone, &self.speaker].into_iter().find(|a| a.name() == name)
     }
 
-    async fn allow_pairing(&self, adapter: &str, device: Address) -> ReqResult<()> {
+    async fn allow_pairing(&self, adapter: &str, device: Address, code: Option<u32>) -> ReqResult<()> {
         let ok = if adapter == self.speaker.name() {
             true // outgoing pairing we started from the UI
         } else if adapter == self.phone.name() {
@@ -203,6 +215,11 @@ impl App {
         };
         if ok {
             info!("pairing accepted: {device} on {adapter}");
+            if let Some(code) = code {
+                // Shown in the web UI for a minute so it can be compared with the one on the phone
+                let until = Instant::now() + Duration::from_secs(60);
+                self.rt.lock().await.passkey = Some(PairCode { adapter: adapter.to_string(), device, code, until });
+            }
             Ok(())
         } else {
             warn!("pairing rejected (window closed): {device} on {adapter}");
@@ -392,11 +409,11 @@ async fn register_agent(session: &Session, app: &Arc<App>) -> Result<AgentHandle
         request_default: true,
         request_confirmation: Some(Box::new(move |req: RequestConfirmation| {
             let app = a1.clone();
-            Box::pin(async move { app.allow_pairing(&req.adapter, req.device).await })
+            Box::pin(async move { app.allow_pairing(&req.adapter, req.device, Some(req.passkey)).await })
         })),
         request_authorization: Some(Box::new(move |req: RequestAuthorization| {
             let app = a2.clone();
-            Box::pin(async move { app.allow_pairing(&req.adapter, req.device).await })
+            Box::pin(async move { app.allow_pairing(&req.adapter, req.device, None).await })
         })),
         authorize_service: Some(Box::new(move |req: AuthorizeService| {
             let app = a3.clone();
@@ -582,8 +599,12 @@ fn remaining(t: Option<Instant>) -> u64 {
 
 async fn api_state(State(app): State<Arc<App>>) -> ApiResult {
     let output = app.output().await;
-    let (window, scan, busy, last_error, failures, retry_in) = {
-        let rt = app.rt.lock().await;
+    let (window, scan, busy, last_error, failures, retry_in, code) = {
+        let mut rt = app.rt.lock().await;
+        if matches!(&rt.passkey, Some(c) if c.until <= Instant::now()) {
+            rt.passkey = None;
+        }
+        let code = rt.passkey.as_ref().map(|c| (c.adapter.clone(), c.device, c.code, remaining(Some(c.until))));
         (
             remaining(rt.window_until),
             remaining(rt.scan_until),
@@ -591,7 +612,18 @@ async fn api_state(State(app): State<Arc<App>>) -> ApiResult {
             rt.last_error.clone(),
             rt.reconnect_failures,
             remaining(rt.next_reconnect),
+            code,
         )
+    };
+    let pairing = match code {
+        Some((adapter, device, code, left)) => {
+            let name = match app.adapter_by_name(&adapter).and_then(|a| a.device(device).ok()) {
+                Some(d) => d.alias().await.ok(),
+                None => None,
+            };
+            Some(json!({ "device": device.to_string(), "name": name, "code": format!("{code:06}"), "remaining": left }))
+        }
+        None => None,
     };
 
     let phones: Vec<Dev> = list_devices(&app.phone, None).await.into_iter().filter(|d| d.paired).collect();
@@ -617,6 +649,7 @@ async fn api_state(State(app): State<Arc<App>>) -> ApiResult {
         "output": output.map(|a| a.to_string()),
         "reconnect_failures": failures,
         "reconnect_in": retry_in,
+        "pairing": pairing,
         "phones": phones,
         "speakers": speakers,
         "mixer": mixer,
@@ -638,6 +671,24 @@ async fn api_scan(State(app): State<Arc<App>>) -> ApiResult {
 }
 async fn api_scan_stop(State(app): State<Arc<App>>) -> ApiResult {
     app.stop_scan().await;
+    ok()
+}
+#[derive(Deserialize)]
+struct NameBody {
+    name: String,
+}
+/// Set the name phones see when they scan. An empty name resets it to the host's name.
+async fn api_name(State(app): State<Arc<App>>, Json(b): Json<NameBody>) -> ApiResult {
+    let name = b.name.trim().to_string();
+    if name.len() > 248 {
+        return Err(anyhow!("name is too long (max 248 bytes)").into());
+    }
+    if name.chars().any(|c| c.is_control()) {
+        return Err(anyhow!("name contains control characters").into());
+    }
+    app.phone.set_alias(name.clone()).await?;
+    app.persisted.lock().await.name = (!name.is_empty()).then_some(name);
+    app.save().await;
     ok()
 }
 async fn api_output_clear(State(app): State<Arc<App>>) -> ApiResult {
@@ -732,6 +783,9 @@ async fn main() -> Result<()> {
         a.set_discoverable(false).await.ok(); // the pairing window turns it on when asked
     }
     phone.set_pairable(true).await.ok();
+    if let Some(name) = &persisted.name {
+        phone.set_alias(name.clone()).await.ok();
+    }
 
     let listen = cfg.listen;
     let app = Arc::new(App { cfg, phone, speaker, persisted: Mutex::new(persisted), rt: Mutex::new(Runtime::default()) });
@@ -745,6 +799,7 @@ async fn main() -> Result<()> {
         .route("/api/pair-window/close", post(api_window_close))
         .route("/api/scan", post(api_scan))
         .route("/api/scan/stop", post(api_scan_stop))
+        .route("/api/name", post(api_name))
         .route("/api/output/clear", post(api_output_clear))
         .route("/api/speaker/{addr}/{action}", post(api_speaker))
         .route("/api/phone/{addr}/{action}", post(api_phone))

@@ -20,9 +20,17 @@
   .chips { display: flex; gap: 8px; flex-wrap: wrap; }
   .chip { background: var(--chip); border-radius: 999px; padding: 2px 10px; font-size: 12.5px; color: var(--muted); }
   .chip b { color: var(--text); font-weight: 600; }
-  main { display: grid; gap: 14px; padding: 12px 20px 30px; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); align-items: start; }
-  section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
-  section h2 { margin: 0 0 2px; font-size: 15.5px; font-weight: 650; display: flex; align-items: center; gap: 8px; }
+  main { display: flex; flex-direction: column; gap: 12px; padding: 12px 20px 30px; max-width: 760px; margin: 0 auto; }
+  details.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 0 16px; }
+  details.card > summary { list-style: none; cursor: pointer; padding: 14px 0; display: flex; align-items: center; gap: 8px; user-select: none; }
+  details.card > summary::-webkit-details-marker { display: none; }
+  details.card > summary::after { content: ""; margin-left: auto; width: 8px; height: 8px; border: solid var(--muted); border-width: 0 2px 2px 0;
+                                  transform: rotate(45deg); transition: transform .15s; flex: none; }
+  details.card[open] > summary::after { transform: rotate(-135deg); }
+  details.card[open] > summary { padding-bottom: 4px; }
+  details.card > .body { padding-bottom: 14px; }
+  details.card h2 { margin: 0; font-size: 15.5px; font-weight: 650; display: flex; align-items: center; gap: 8px; }
+  .sum { color: var(--muted); font-size: 12.5px; font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .sub { color: var(--muted); font-size: 13px; margin-bottom: 10px; }
   .row { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-top: 1px solid var(--line); }
   .row:first-of-type { border-top: 0; }
@@ -49,6 +57,10 @@
   #toast { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); max-width: 92vw; background: var(--bad);
            color: #fff; padding: 9px 14px; border-radius: 10px; font-size: 13.5px; display: none; z-index: 9; }
   #toast.info { background: var(--accent); }
+  input[type=text] { font: inherit; font-size: 13.5px; flex: 1; min-width: 140px; padding: 5px 8px; border: 1px solid var(--line);
+                     border-radius: 8px; background: transparent; color: var(--text); }
+  .pin { margin: 8px 0; padding: 12px; border: 1px solid var(--accent); border-radius: 10px; background: var(--chip); text-align: center; }
+  .pin .code { font-size: 32px; font-weight: 700; letter-spacing: .18em; font-variant-numeric: tabular-nums; }
   .err { color: var(--bad); font-size: 12.5px; margin-top: 6px; }
 </style>
 </head>
@@ -58,31 +70,46 @@
   <div class="chips" id="chips"></div>
 </header>
 <main>
-  <section>
-    <h2>🔊 Output speaker</h2>
+  <details class="card" id="card-output" open>
+    <summary><h2>🔊 Output speaker</h2><span class="sum" id="sum-output"></span></summary>
+    <div class="body">
     <div class="sub">Connected through the speaker adapter. Reconnects automatically.</div>
     <div id="output"></div>
-  </section>
+  </div>
+  </details>
 
-  <section>
-    <h2>📱 Phones</h2>
+  <details class="card" id="card-phones" open>
+    <summary><h2>📱 Phones</h2><span class="sum" id="sum-phones"></span></summary>
+    <div class="body">
     <div class="sub">Phones pair with the phone adapter and stream into the mixer.</div>
     <div class="bar" id="windowbar"></div>
+    <div id="pinbox"></div>
+    <form class="bar" id="nameform">
+      <label class="meta" for="name">Discoverable name</label>
+      <input type="text" id="name" maxlength="64" placeholder="Name phones see" autocomplete="off">
+      <button class="primary" type="submit">Save</button>
+      <button type="button" id="namereset" title="Use the host's name">Reset</button>
+    </form>
     <div id="phones"></div>
-  </section>
+  </div>
+  </details>
 
-  <section>
-    <h2>🔎 Find a speaker</h2>
+  <details class="card" id="card-find" open>
+    <summary><h2>🔎 Find a speaker</h2><span class="sum" id="sum-find"></span></summary>
+    <div class="body">
     <div class="sub">Put the speaker in pairing mode, then scan. Scanning can briefly stutter playback.</div>
     <div class="bar" id="scanbar"></div>
     <div id="speakers"></div>
-  </section>
+  </div>
+  </details>
 
-  <section>
-    <h2>🎚️ Mixer</h2>
+  <details class="card" id="card-mixer" open>
+    <summary><h2>🎚️ Mixer</h2><span class="sum" id="sum-mixer"></span></summary>
+    <div class="body">
     <div class="sub">Each phone is its own channel. The output's volume is the master.</div>
     <div id="mixer"></div>
-  </section>
+  </div>
+  </details>
 </main>
 <div id="toast"></div>
 
@@ -147,6 +174,17 @@ function render(s) {
     ? `<button data-act="pair-window/close">Stop pairing</button><span>Discoverable as <b>${esc(pa.alias)}</b> — <span class="count">${w}s</span></span>`
     : `<button class="primary" data-act="pair-window">Pair a new phone</button><span class="meta">Opens a ${"2-minute"} pairing window</span>`;
 
+  // Pairing code to compare with the phone's prompt
+  const pr = s.pairing;
+  $("pinbox").innerHTML = pr
+    ? `<div class="pin"><div class="meta">Pairing with <b>${esc(pr.name || pr.device)}</b> — check this code matches on the device</div>
+       <div class="code">${esc(pr.code)}</div></div>`
+    : "";
+
+  // Discoverable name: don't clobber what's being typed
+  const nameInput = $("name");
+  if (document.activeElement !== nameInput) nameInput.value = pa.alias;
+
   // Phones
   const streaming = new Set(s.mixer.streams.map((n) => n.name));
   $("phones").innerHTML = s.phones.length
@@ -197,6 +235,13 @@ function render(s) {
     $("mixer").innerHTML = html;
   }
 
+  // One-line status shown in each card header (handy when the card is collapsed)
+  const nConn = s.phones.filter((d) => d.connected).length;
+  $("sum-output").textContent = out ? `${out.alias || out.name || out.addr} · ${out.connected ? "connected" : "not connected"}` : "not set";
+  $("sum-phones").textContent = `${nConn} connected · ${s.phones.length} paired` + (w > 0 ? ` · pairing ${w}s` : "");
+  $("sum-find").textContent = sc > 0 ? `scanning ${sc}s` : "";
+  $("sum-mixer").textContent = s.mixer.streams.length ? `${s.mixer.streams.length} streaming` : "idle";
+
   if (s.last_error) toast(s.last_error), post_clear_error();
 }
 function post_clear_error() { /* errors are shown once; the server keeps only the latest */ }
@@ -224,6 +269,16 @@ document.addEventListener("click", (e) => {
   post("/api/" + act, null, b).catch(() => {});
 });
 
+$("nameform").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const name = $("name").value.trim();
+  if (!name) return toast("Enter a name, or press Reset to use the host's name");
+  post("/api/name", { name }, e.submitter).then(() => { $("name").blur(); toast("Name saved", "info"); }).catch(() => {});
+});
+$("namereset").addEventListener("click", (e) => {
+  post("/api/name", { name: "" }, e.target).then(() => { $("name").blur(); toast("Name reset", "info"); }).catch(() => {});
+});
+
 let volTimer = null;
 document.addEventListener("input", (e) => {
   const r = e.target.closest("input[data-vol]");
@@ -234,6 +289,18 @@ document.addEventListener("input", (e) => {
   volTimer = setTimeout(() => post(`/api/node/${r.dataset.vol}/volume`, { volume: r.value / 100 }).catch(() => {}), 120);
 });
 document.addEventListener("change", (e) => { if (e.target.closest("input[data-vol]")) setTimeout(() => (dragging = false), 400); });
+
+// Remember which cards are open across reloads
+const CARDS = [...document.querySelectorAll("details.card")];
+let saved = {};
+try { saved = JSON.parse(localStorage.getItem("bam.cards") || "{}"); } catch {}
+for (const d of CARDS) {
+  if (d.id in saved) d.open = saved[d.id];
+  d.addEventListener("toggle", () => {
+    saved[d.id] = d.open;
+    try { localStorage.setItem("bam.cards", JSON.stringify(saved)); } catch {}
+  });
+}
 
 refresh();
 </script>
