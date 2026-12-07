@@ -36,8 +36,6 @@ use serde_json::{json, Value};
 use tokio::{process::Command, sync::Mutex, task::JoinHandle};
 use tracing::{error, info, warn};
 
-mod call;
-
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const A2DP_SINK: Uuid = Uuid::from_u128(0x0000110b_0000_1000_8000_00805f9b34fb);
 const CSRF_HEADER: &str = "x-requested-with";
@@ -108,9 +106,6 @@ struct Persisted {
     phone_adapter: Option<String>,
     #[serde(default)]
     speaker_adapter: Option<String>,
-    /// Mic for calls: None/"auto" (speaker's mic, else the PC's), "pc", or a PipeWire node name.
-    #[serde(default)]
-    call_mic: Option<String>,
 }
 
 #[derive(Default)]
@@ -138,8 +133,6 @@ struct Runtime {
     next_reconnect: Option<Instant>,
     /// Numeric-comparison code of the pairing in progress, so the UI can show it.
     passkey: Option<PairCode>,
-    /// The call in progress, if any.
-    call: Option<call::Call>,
 }
 
 fn is_open(until: Option<Instant>) -> bool {
@@ -626,8 +619,6 @@ struct Node {
 struct Mixer {
     sinks: Vec<Node>,
     streams: Vec<Node>,
-    /// Microphones (Audio/Source).
-    sources: Vec<Node>,
 }
 
 async fn run(cmd: &str, args: &[&str]) -> Result<Vec<u8>> {
@@ -646,21 +637,18 @@ async fn pw_mixer() -> Result<Mixer> {
     let dump: Value = serde_json::from_slice(&run("pw-dump", &[]).await?).context("parsing pw-dump")?;
     let objs = dump.as_array().cloned().unwrap_or_default();
 
-    let (mut default_sink, mut default_source) = (None, None);
+    let mut default_sink = None;
     for o in &objs {
         if o["type"] == "PipeWire:Interface:Metadata" && o["props"]["metadata.name"] == "default" {
             for m in o["metadata"].as_array().into_iter().flatten() {
-                let slot = match m["key"].as_str() {
-                    Some("default.audio.sink") => &mut default_sink,
-                    Some("default.audio.source") => &mut default_source,
-                    _ => continue,
-                };
-                let v = &m["value"];
-                let parsed: Value = match v.as_str() {
-                    Some(s) => serde_json::from_str(s).unwrap_or(Value::Null),
-                    None => v.clone(),
-                };
-                *slot = parsed["name"].as_str().map(str::to_owned);
+                if m["key"] == "default.audio.sink" {
+                    let v = &m["value"];
+                    let parsed: Value = match v.as_str() {
+                        Some(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+                        None => v.clone(),
+                    };
+                    default_sink = parsed["name"].as_str().map(str::to_owned);
+                }
             }
         }
     }
@@ -674,8 +662,7 @@ async fn pw_mixer() -> Result<Mixer> {
         let class = props["media.class"].as_str().unwrap_or_default().to_owned();
         let is_sink = class == "Audio/Sink";
         let is_stream = class.starts_with("Stream/Output/Audio");
-        let is_source = class == "Audio/Source";
-        if !is_sink && !is_stream && !is_source {
+        if !is_sink && !is_stream {
             continue;
         }
         let name = props["node.name"].as_str().unwrap_or_default().to_owned();
@@ -692,20 +679,14 @@ async fn pw_mixer() -> Result<Mixer> {
                 .or(props["application.name"].as_str())
                 .unwrap_or(&name)
                 .to_owned(),
-            is_default: if is_source { &default_source } else { &default_sink }.as_deref() == Some(name.as_str()),
+            is_default: default_sink.as_deref() == Some(name.as_str()),
             codec: props["api.bluez5.codec"].as_str().map(str::to_owned),
             muted: p["mute"].as_bool().unwrap_or(false),
             volume,
             class,
             name,
         };
-        if is_sink {
-            mixer.sinks.push(node)
-        } else if is_source {
-            mixer.sources.push(node)
-        } else {
-            mixer.streams.push(node)
-        }
+        if is_sink { mixer.sinks.push(node) } else { mixer.streams.push(node) }
     }
     Ok(mixer)
 }
@@ -992,19 +973,6 @@ async fn api_state(State(app): State<Arc<App>>) -> ApiResult {
             code,
         )
     };
-    let call = app.rt.lock().await.call.clone();
-    let call = match call {
-        Some(c) => {
-            let name = match app.phone.device(c.phone) {
-                Ok(d) => d.alias().await.ok(),
-                Err(_) => None,
-            };
-            Some(json!({ "phone": c.phone.to_string(), "name": name, "mic": c.mic, "mic_node": c.mic_node }))
-        }
-        None => None,
-    };
-    let speaker_mic = call::speaker_with_mic(&app).await.is_some();
-    let call_mic = app.persisted.lock().await.call_mic.clone().unwrap_or_else(|| "auto".into());
     let pairing = match code {
         Some((adapter, device, code, left)) => {
             let name = match app.adapter_by_name(&adapter).and_then(|a| a.device(device).ok()) {
@@ -1044,9 +1012,6 @@ async fn api_state(State(app): State<Arc<App>>) -> ApiResult {
         "reconnect_failures": failures,
         "reconnect_in": retry_in,
         "pairing": pairing,
-        "call": call,
-        "call_mic": call_mic,
-        "speaker_has_mic": speaker_mic,
         "phones": phones,
         "speakers": speakers,
         "mixer": mixer,
@@ -1121,20 +1086,6 @@ async fn api_name(State(app): State<Arc<App>>, Json(b): Json<NameBody>) -> ApiRe
     let mut p = app.persisted.lock().await;
     if output { p.output_name = saved } else { p.name = saved }
     drop(p);
-    app.save().await;
-    ok()
-}
-#[derive(Deserialize)]
-struct CallMicBody {
-    mic: String,
-}
-/// Which mic calls use: "auto", "pc", or a PipeWire source node name. Applies from the next call.
-async fn api_call_mic(State(app): State<Arc<App>>, Json(b): Json<CallMicBody>) -> ApiResult {
-    let mic = b.mic.trim().to_string();
-    if mic.is_empty() || mic.len() > 256 || mic.chars().any(|c| c.is_control()) {
-        return Err(anyhow!("bad mic name").into());
-    }
-    app.persisted.lock().await.call_mic = (mic != "auto").then_some(mic);
     app.save().await;
     ok()
 }
@@ -1257,7 +1208,6 @@ async fn main() -> Result<()> {
     let app = Arc::new(App { cfg, session: session.clone(), phone, speaker, persisted: Mutex::new(persisted), rt: Mutex::new(Runtime::default()), started: Instant::now() });
     let _agent = register_agent(&session, &app).await.context("registering pairing agent")?;
     tokio::spawn(background(app.clone()));
-    tokio::spawn(call::watch(app.clone()));
 
     let api = Router::new()
         .route("/", get(|| async { Html(INDEX_HTML) }))
@@ -1269,7 +1219,6 @@ async fn main() -> Result<()> {
         .route("/api/scan", post(api_scan))
         .route("/api/scan/stop", post(api_scan_stop))
         .route("/api/name", post(api_name))
-        .route("/api/call-mic", post(api_call_mic))
         .route("/api/system", get(api_system))
         .route("/api/adapters", get(api_adapters).post(api_adapters_set))
         .route("/api/output/clear", post(api_output_clear))

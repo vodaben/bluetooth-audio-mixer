@@ -1,14 +1,13 @@
 # Bluetooth Audio Mixer
 
-Lets several phones play into one Bluetooth speaker or car stereo at the same time, and take calls through it.
+Lets several phones play into one Bluetooth speaker or car stereo at the same time. It plays music only: calls stay on the phone.
 
 Most Bluetooth speakers accept audio from only one source at a time. Bluetooth Audio Mixer runs on a small Linux machine with two Bluetooth adapters. Phones pair with the first adapter as if it were a speaker. PipeWire mixes their streams, and the second adapter sends the mix to your real speaker or car stereo. A web UI handles pairing, choosing the speaker, volume and settings.
 
 ```
 Phone A ─┐  adapter 1 (phone side,               adapter 2 (speaker side)
 Phone B ─┼─► shows up as a speaker) ─► PipeWire mix ─────────────────► Bluetooth speaker
-Phone C ─┘                                  ▲
-                                            └── mic for calls: the speaker's own mic, or the PC's
+Phone C ─┘
 ```
 
 It is a single Rust binary with the web page built in. It talks to BlueZ over D-Bus and to PipeWire through `wpctl` and `pw-dump`.
@@ -16,7 +15,7 @@ It is a single Rust binary with the web page built in. It talks to BlueZ over D-
 ## Features
 
 - **Mixing.** Any number of phones stream at once. Each gets its own volume slider; the output's volume is the master.
-- **Calls.** Phones also see the mixer as a hands-free kit (HFP), so calls play through the speaker. The caller hears the output speaker's own mic if it has one, otherwise the PC's mic (always the PC's mic with a car stereo).
+- **Music only.** The mixer offers only A2DP, not the hands-free profile, so phones keep calls on the handset.
 - **Speakers or car stereos.** The mixer connects out to a speaker. A car stereo can also find it and pair with it the way it pairs with a phone.
 - **Pairing on demand.** The phone adapter is discoverable only during a 2-minute pairing window you open from the UI, and it shows the pairing code to compare with the phone.
 - **Self-healing output.** It keeps the chosen speaker connected, reconnecting with backoff when it drops, and keeps it the default output.
@@ -33,7 +32,6 @@ Each section is a card you can collapse; the header of each shows a one-line sta
 | **Phones** | **Pair a new phone** opens the pairing window and shows the pairing code. Set the discoverable name. Trust, disconnect or remove phones. |
 | **Find a speaker** | Scans on the speaker adapter. Pair, connect, **Use as output**, or unpair. |
 | **Mixer** | Master volume, plus volume and mute for each phone stream, with the codec in use. |
-| **Microphone** | Shows a call in progress and which mic the caller hears. Choose the mic for calls: **Auto**, the PC's mic, or a specific mic. Volume and mute for each mic. |
 | **Advanced** | Choose which adapter faces the phones and which faces the speaker, or swap them. Saving restarts the mixer. |
 | **System** | Each adapter's hardware, state and audio profiles; BlueZ, PipeWire and WirePlumber versions; host OS, kernel and uptime. |
 
@@ -43,14 +41,12 @@ Each section is a card you can collapse; the header of each shows a one-line sta
 
 - A Linux machine that stays on: a mini PC, an old laptop or a home server.
 - Two Bluetooth adapters, one for phones and one for the speaker. A built-in Intel card plus a USB dongle works well.
-- For the PC-mic fallback during calls, a built-in or USB microphone.
 
 **Software on that machine**
 
 - BlueZ, with the `hostname` plugin disabled (`--noplugin=hostname`) so the phone adapter keeps the *Loudspeaker* device class.
 - PipeWire with WirePlumber 0.5, configured by the drop-ins in `deploy/user-config/`:
-  - Bluetooth roles `a2dp_sink a2dp_source hfp_hf hfp_ag hsp_ag` (A2DP for music, HFP/HSP for calls).
-  - WirePlumber's headset autoswitch off, since the mixer switches the speaker's profile itself.
+  - Bluetooth roles `a2dp_sink a2dp_source` only (music; no hands-free profile, so no calls).
   - `seat-monitoring` off, so Bluetooth audio keeps working with nobody logged in.
 - `wpctl` and `pw-dump`, which ship with PipeWire and WirePlumber.
 
@@ -144,8 +140,6 @@ A car stereo receives audio the way a speaker does, but it usually expects to fi
 - **The car searches.** In **Output**, press **Let a car find the mixer**. For two minutes, the output adapter is discoverable under its adapter name. On the car, add a new phone or device and choose that name. If the car shows a code, check it matches the one in the UI. Older cars ask for a PIN, which is the one next to the button (default `0000`, or `BAM_CAR_PIN`); change it before opening the window if your car insists on its own. Once the car pairs, it becomes the output, and the mixer reconnects to it like a speaker.
 - **The mixer searches.** If the car can be made visible ("discoverable" or "pairing mode" in its Bluetooth menu), scan for it in **Find a speaker** and press **Use as output**.
 
-Some cars also connect as a hands-free kit. With **Auto** in **Microphone**, calls then use the car's own mic. If calls don't come through the car, choose **The PC's mic**.
-
 The output adapter announces itself with the device class from `/etc/bluetooth/main.conf`, which `setup-host.sh` sets to *Loudspeaker*. Some head units list only phones when they search. If yours doesn't show the mixer, try presenting the output adapter as a smartphone until bluetoothd next restarts, and open the window again:
 
 ```bash
@@ -153,20 +147,6 @@ sudo btmgmt --index <N> class 2 12   # N from hciN of the output adapter; major 
 ```
 
 If that makes the car see it, please open an issue: the mixer could set this itself.
-
-### Calls
-
-Calls on a paired phone come through the mixer automatically: you hear the caller on the speaker, and the caller hears the mic set in **Microphone → Mic for calls**.
-
-| Setting | Mic the caller hears |
-|---|---|
-| **Auto** (default) | The output speaker's own mic, if it is connected and has one. Otherwise the PC's mic. Car stereos always use the PC's mic: switched to their call profile they play only a moment of the call, so they stay on A2DP. |
-| **The PC's mic** | Always the PC's mic |
-| A specific mic | That mic, or the PC's mic if it isn't available |
-
-With **Auto** and a speaker that has a mic, the mixer switches the speaker to its headset profile when the call starts and back to A2DP when it ends. While the call lasts, everything on the speaker, including other phones' music, plays at call quality.
-
-A phone paired before call support was turned on has to be forgotten on the phone and paired again before it offers calls.
 
 ## Configuration
 
@@ -196,7 +176,6 @@ These live in the state file and are reapplied when the service starts.
 | `name` | Phones | Phone adapter's discoverable name. Empty means the host's name. |
 | `output_name` | Output | Output adapter's name |
 | `phone_adapter`, `speaker_adapter` | Advanced | Adapter choice. Overrides the env file; if a saved adapter is missing, the env file is used. |
-| `call_mic` | Microphone | `pc` or a PipeWire source name. Absent means **Auto**. |
 
 ## HTTP API
 
@@ -204,7 +183,7 @@ The web UI uses a small JSON API, which you can script against. Every request ne
 
 | Method and path | What it does |
 |---|---|
-| `GET /api/state` | Everything the UI shows: adapters, phones, speakers, mixer, call, pairing code |
+| `GET /api/state` | Everything the UI shows: adapters, phones, speakers, mixer, pairing code |
 | `GET /api/system` | Adapter hardware and profiles, software versions, host details |
 | `GET /api/adapters` | All adapters and which ones are in use |
 | `POST /api/adapters` | `{"phone": MAC, "speaker": MAC}` saves the choice and restarts; both `null` goes back to the env file |
@@ -215,8 +194,7 @@ The web UI uses a small JSON API, which you can script against. Every request ne
 | `POST /api/phone/{mac}/{action}` | `trust`, `disconnect` or `remove` |
 | `POST /api/output/clear` | Unset the output speaker |
 | `POST /api/name` | `{"name": "…", "adapter": "phone" \| "output"}`; an empty name resets to the host's name |
-| `POST /api/call-mic` | `{"mic": "auto" \| "pc" \| source name}` |
-| `POST /api/node/{id}/volume` | `{"volume": 0.0–1.0}` for a sink, stream or mic |
+| `POST /api/node/{id}/volume` | `{"volume": 0.0–1.0}` for a sink or stream |
 | `POST /api/node/{id}/mute`, `/api/node/{id}/default` | Toggle mute, or make the node the default |
 
 ## Security notes
@@ -242,9 +220,6 @@ wpctl status                                    # PipeWire graph, run as the aud
 | Audio goes to *Dummy Output* until someone logs in | Run `setup-host.sh` and reboot: the user needs the `audio` group, and the login screen must not run WirePlumber. |
 | Everything stops after a while with nobody logged in | The machine suspended. `setup-host.sh` disables suspend. |
 | Phone connected but "idle" | The phone's media output isn't set to the mixer. |
-| Calls stay on the phone | Forget the mixer on the phone and pair again, so it picks up the hands-free profile. Check **System** lists *HFP hands-free* for the phone adapter. |
-| Caller can't hear you | **Microphone** shows which mic is in use. If it says no mic is available, the PC has none that PipeWire can open (see *Dummy Output* above). |
-| Caller hears an echo | There's no echo cancellation. Use the speaker's own mic, or keep the PC's mic away from the speaker. |
 | `br-connection-key-missing` | The speaker forgot the pairing. Unpair it, then **Use as output** again. |
 | `Host is down` | The speaker is asleep, out of range or connected to another device. For a car, the ignition is off. |
 | The car doesn't list the mixer when it searches | Check the car pairing window is open. Some cars list only phones: see the `btmgmt class` test in *Car stereo*. |
@@ -254,7 +229,6 @@ wpctl status                                    # PipeWire graph, run as the aud
 
 ```
 src/main.rs          service: config, BlueZ agent, keepalive, PipeWire, HTTP API
-src/call.rs          call detection and mic selection
 static/index.html    the web UI, built into the binary
 deploy/              build and deploy scripts, systemd units, host setup, env example
 deploy/user-config/  PipeWire and WirePlumber drop-ins
