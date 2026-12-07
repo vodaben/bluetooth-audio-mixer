@@ -14,6 +14,7 @@
             --accent: #3b82f6; --ok: #4ade80; --warn: #fbbf24; --bad: #f87171; --chip: #1e2533; }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body { margin: 0; font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text); }
   header { padding: 18px 20px 6px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px 16px; }
   header h1 { margin: 0; font-size: 20px; font-weight: 650; }
@@ -78,10 +79,17 @@
 </header>
 <main>
   <details class="card" id="card-output" open>
-    <summary><h2>🔊 Output speaker</h2><span class="sum" id="sum-output"></span></summary>
+    <summary><h2>🔊 Output</h2><span class="sum" id="sum-output"></span></summary>
     <div class="body">
-    <div class="sub">Connected through the speaker adapter. Reconnects automatically.</div>
+    <div class="sub">A speaker or car stereo, connected through the output adapter. Reconnects automatically.</div>
     <div id="output"></div>
+    <div class="bar" id="carbar" style="margin-top: 10px"></div>
+    <form class="bar" id="carform" style="margin-top: 10px">
+      <button class="primary" type="submit">Let a car find the mixer</button>
+      <label class="meta" for="carpin">PIN for older cars</label>
+      <input type="text" id="carpin" maxlength="16" autocomplete="off" style="flex: none; width: 90px; min-width: 0">
+    </form>
+    <div id="pinbox-output"></div>
     <form class="bar nameform" data-adapter="output" style="margin-top: 10px">
       <label class="meta" for="name-output">Adapter name</label>
       <input type="text" id="name-output" maxlength="64" placeholder="Name the speaker sees" autocomplete="off">
@@ -110,7 +118,7 @@
   <details class="card" id="card-find" open>
     <summary><h2>🔎 Find a speaker</h2><span class="sum" id="sum-find"></span></summary>
     <div class="body">
-    <div class="sub">Put the speaker in pairing mode, then scan. Scanning can briefly stutter playback.</div>
+    <div class="sub">Put the speaker in pairing mode, then scan. A car stereo that can be made visible works too; if it only searches for phones, use <b>Let a car find the mixer</b> above instead. Scanning can briefly stutter playback.</div>
     <div class="bar" id="scanbar"></div>
     <div id="speakers"></div>
   </div>
@@ -217,7 +225,19 @@ function render(s) {
        <div class="meta">${out.connected ? (sink ? (sink.is_default ? "Playing as the default output" : "Connected, not the default output yet") : "Connected — waiting for the audio profile") : (s.reconnect_failures > 0
              ? `Not connected — ${s.reconnect_failures} failed attempt${s.reconnect_failures > 1 ? "s" : ""}, retrying in ${s.reconnect_in}s. If it's AirPods or Beats, another Apple device may be taking them back.`
              : "Not connected — reconnecting…")}</div>`
-    : `<div class="empty">No output speaker set. Scan for one below and press <b>Use as output</b>.</div>`;
+    : `<div class="empty">No output set. Scan for a speaker below and press <b>Use as output</b>, or press <b>Let a car find the mixer</b>.</div>`;
+
+  // Car pairing window: the output adapter is discoverable so a car stereo can find it
+  const cw = s.car_window_remaining;
+  $("carform").hidden = cw > 0;
+  const pinInput = $("carpin");
+  if (!pinInput.value && document.activeElement !== pinInput) pinInput.value = s.car_pin_default;
+  $("carbar").hidden = !(cw > 0);
+  $("carbar").innerHTML = cw > 0
+    ? `<button data-act="car-window/close">Stop</button><span>Discoverable as <b>${esc(sa.alias)}</b> — <span class="count">${cw}s</span>.
+       On the car, search for a new phone or device and choose <b>${esc(sa.alias)}</b>. If it asks for a PIN, it's <b>${esc(s.car_pin)}</b>.
+       Once it pairs, it becomes the output.</span>`
+    : "";
 
   // Pairing window
   const w = s.pair_window_remaining;
@@ -225,12 +245,14 @@ function render(s) {
     ? `<button data-act="pair-window/close">Stop pairing</button><span>Discoverable as <b>${esc(pa.alias)}</b> — <span class="count">${w}s</span></span>`
     : `<button class="primary" data-act="pair-window">Pair a new phone</button><span class="meta">Opens a ${"2-minute"} pairing window</span>`;
 
-  // Pairing code to compare with the phone's prompt
+  // Pairing code to compare with the phone's (or car's) prompt, in the card of the adapter it's on
   const pr = s.pairing;
-  $("pinbox").innerHTML = pr
+  const pinHtml = pr
     ? `<div class="pin"><div class="meta">Pairing with <b>${esc(pr.name || pr.device)}</b> — check this code matches on the device</div>
        <div class="code">${esc(pr.code)}</div></div>`
     : "";
+  $("pinbox").innerHTML = pr && pr.side !== "output" ? pinHtml : "";
+  $("pinbox-output").innerHTML = pr && pr.side === "output" ? pinHtml : "";
 
   // Discoverable name: don't clobber what's being typed
   for (const [id, a] of [["name-phone", pa], ["name-output", sa]]) {
@@ -290,7 +312,8 @@ function render(s) {
 
   // One-line status shown in each card header (handy when the card is collapsed)
   const nConn = s.phones.filter((d) => d.connected).length;
-  $("sum-output").textContent = out ? `${out.alias || out.name || out.addr} · ${out.connected ? "connected" : "not connected"}` : "not set";
+  $("sum-output").textContent = (out ? `${out.alias || out.name || out.addr} · ${out.connected ? "connected" : "not connected"}` : "not set")
+    + (cw > 0 ? ` · car pairing ${cw}s` : "");
   $("sum-phones").textContent = `${nConn} connected · ${s.phones.length} paired` + (w > 0 ? ` · pairing ${w}s` : "") + (s.call ? " · 📞 in a call" : "");
   $("sum-find").textContent = sc > 0 ? `scanning ${sc}s` : "";
   renderMic(s);
@@ -354,7 +377,7 @@ async function refresh() {
     state = s; render(s);
   } catch (e) { toast(e.message); }
   clearTimeout(timer);
-  const fast = state && (state.scan_remaining > 0 || state.pair_window_remaining > 0 || state.busy);
+  const fast = state && (state.scan_remaining > 0 || state.pair_window_remaining > 0 || state.car_window_remaining > 0 || state.busy);
   timer = setTimeout(refresh, fast ? 1000 : 2500);
 }
 
@@ -379,6 +402,13 @@ for (const form of document.querySelectorAll("form.nameform")) {
   });
   form.querySelector(".namereset").addEventListener("click", (e) => save("", e.target, "Name reset"));
 }
+
+$("carform").addEventListener("submit", (e) => {
+  e.preventDefault();
+  const pin = $("carpin").value.trim();
+  if (pin && !/^[A-Za-z0-9]{1,16}$/.test(pin)) return toast("A PIN is 1 to 16 letters or digits");
+  post("/api/car-window", { pin: pin || null }, e.submitter).catch(() => {});
+});
 
 let volTimer = null;
 document.addEventListener("input", (e) => {

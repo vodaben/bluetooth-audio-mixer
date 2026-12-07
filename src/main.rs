@@ -1,7 +1,8 @@
 //! Bluetooth Audio Mixer — web control for a two-adapter Bluetooth mixer.
 //!
 //! * Phone adapter  (e.g. AX210): phones pair here and stream A2DP in.
-//! * Speaker adapter (e.g. UB500): connects out to one Bluetooth speaker.
+//! * Speaker adapter (e.g. UB500): connects out to one Bluetooth speaker, or is found by a
+//!   car stereo, which pairs with it the way it would with a phone.
 //! * PipeWire mixes every phone stream into the speaker.
 //!
 //! This service replaces `bt-agent` (pairing agent) and `bt-speaker` (keepalive).
@@ -24,7 +25,9 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use bluer::{
-    agent::{Agent, AgentHandle, AuthorizeService, ReqError, ReqResult, RequestAuthorization, RequestConfirmation},
+    agent::{
+        Agent, AgentHandle, AuthorizeService, ReqError, ReqResult, RequestAuthorization, RequestConfirmation, RequestPinCode,
+    },
     Adapter, Address, DiscoveryFilter, DiscoveryTransport, Session, Uuid,
 };
 use futures::StreamExt;
@@ -51,6 +54,8 @@ struct Config {
     state_file: PathBuf,
     window_secs: u64,
     scan_secs: u64,
+    /// PIN offered to car stereos that use legacy (pre-2.1) PIN pairing.
+    car_pin: String,
 }
 
 impl Config {
@@ -72,8 +77,18 @@ impl Config {
                 .into(),
             window_secs: var("BAM_PAIR_WINDOW_SECS").and_then(|v| v.parse().ok()).unwrap_or(120),
             scan_secs: var("BAM_SCAN_SECS").and_then(|v| v.parse().ok()).unwrap_or(30),
+            car_pin: valid_pin(&var("BAM_CAR_PIN").unwrap_or_else(|| "0000".into())).context("BAM_CAR_PIN")?,
         })
     }
+}
+
+/// A legacy pairing PIN: 1 to 16 letters or digits, as BlueZ accepts.
+fn valid_pin(pin: &str) -> Result<String> {
+    let pin = pin.trim();
+    if pin.is_empty() || pin.len() > 16 || !pin.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(anyhow!("a PIN is 1 to 16 letters or digits"));
+    }
+    Ok(pin.to_string())
 }
 
 // ───────────────────────────── state ─────────────────────────────
@@ -104,8 +119,19 @@ struct Runtime {
     window_task: Option<JoinHandle<()>>,
     scan_until: Option<Instant>,
     scan_task: Option<JoinHandle<()>>,
+    /// Car pairing window: the output adapter is discoverable so a car stereo can find and pair with it.
+    car_until: Option<Instant>,
+    car_task: Option<JoinHandle<()>>,
+    car_pin: String,
+    /// Devices already paired on the output adapter when the car window opened.
+    car_before: Vec<Address>,
+    /// The device that asked to pair or connect during the car window.
+    car_candidate: Option<Address>,
     /// Set while a manual speaker operation runs, so the keepalive stays out of the way.
     busy: bool,
+    /// Set while we pair out to a speaker from the UI: the only time the output adapter
+    /// accepts pairing outside the car window.
+    pairing_out: bool,
     last_error: Option<String>,
     /// Keepalive backoff: consecutive reconnect failures and when to try next.
     reconnect_failures: u32,
@@ -114,6 +140,10 @@ struct Runtime {
     passkey: Option<PairCode>,
     /// The call in progress, if any.
     call: Option<call::Call>,
+}
+
+fn is_open(until: Option<Instant>) -> bool {
+    matches!(until, Some(t) if t > Instant::now())
 }
 
 struct PairCode {
@@ -146,7 +176,11 @@ impl App {
     }
 
     async fn window_open(&self) -> bool {
-        matches!(self.rt.lock().await.window_until, Some(t) if t > Instant::now())
+        is_open(self.rt.lock().await.window_until)
+    }
+
+    async fn car_window_open(&self) -> bool {
+        is_open(self.rt.lock().await.car_until)
     }
 
     // ── pairing window (phone side) ──
@@ -184,6 +218,107 @@ impl App {
             t.abort();
         }
         self.finish_window().await
+    }
+
+    // ── car window (output side): a car stereo searches for us, like it would for a phone ──
+
+    async fn open_car_window(self: &Arc<Self>, pin: Option<String>) -> Result<()> {
+        let pin = match pin {
+            Some(p) => valid_pin(&p)?,
+            None => self.cfg.car_pin.clone(),
+        };
+        self.stop_scan().await; // inquiry makes us harder to find
+        let before = self.paired_on_speaker().await;
+        self.speaker.set_pairable(true).await?;
+        self.speaker.set_discoverable(true).await?;
+        let until = Instant::now() + Duration::from_secs(self.cfg.window_secs);
+        let mut rt = self.rt.lock().await;
+        rt.car_until = Some(until);
+        rt.car_pin = pin;
+        rt.car_before = before;
+        rt.car_candidate = None;
+        if let Some(t) = rt.car_task.take() {
+            t.abort();
+        }
+        let app = self.clone();
+        rt.car_task = Some(tokio::spawn(async move {
+            tokio::time::sleep_until(until.into()).await;
+            if let Err(e) = app.finish_car_window().await {
+                warn!("closing car pairing window: {e}");
+            }
+        }));
+        info!("car pairing window open for {}s", self.cfg.window_secs);
+        Ok(())
+    }
+
+    async fn finish_car_window(&self) -> Result<()> {
+        {
+            let mut rt = self.rt.lock().await;
+            rt.car_until = None;
+            rt.car_candidate = None;
+        }
+        self.speaker.set_discoverable(false).await?;
+        info!("car pairing window closed");
+        Ok(())
+    }
+
+    async fn close_car_window(&self) -> Result<()> {
+        let task = self.rt.lock().await.car_task.take();
+        if let Some(t) = task {
+            t.abort();
+        }
+        self.finish_car_window().await
+    }
+
+    async fn paired_on_speaker(&self) -> Vec<Address> {
+        let mut v = Vec::new();
+        for a in self.speaker.device_addresses().await.unwrap_or_default() {
+            if let Ok(d) = self.speaker.device(a) {
+                if d.is_paired().await.unwrap_or(false) {
+                    v.push(a);
+                }
+            }
+        }
+        v
+    }
+
+    /// The car that paired during the car window, if any: the device that asked to pair,
+    /// or else any device that wasn't paired when the window opened.
+    async fn car_paired(&self) -> Option<Address> {
+        let (candidate, before) = {
+            let rt = self.rt.lock().await;
+            (rt.car_candidate, rt.car_before.clone())
+        };
+        let paired = self.paired_on_speaker().await;
+        candidate.filter(|c| paired.contains(c)).or_else(|| paired.into_iter().find(|a| !before.contains(a)))
+    }
+
+    /// Make the car that just paired the output, as "Use as output" does for a speaker.
+    async fn adopt_car(&self, addr: Address) -> Result<()> {
+        let dev = self.speaker.device(addr)?;
+        dev.set_trusted(true).await?;
+        self.persisted.lock().await.output = Some(addr.to_string());
+        self.save().await;
+        self.reset_backoff().await;
+        self.free_speaker_adapter(addr).await;
+        self.close_car_window().await?;
+        info!("car stereo {addr} paired; it is now the output");
+        Ok(())
+    }
+
+    /// Disconnect everything on the speaker adapter except `keep`: only one output should hold it.
+    async fn free_speaker_adapter(&self, keep: Address) {
+        for other in self.speaker.device_addresses().await.unwrap_or_default() {
+            if other == keep {
+                continue;
+            }
+            if let Ok(o) = self.speaker.device(other) {
+                if o.is_connected().await.unwrap_or(false) {
+                    info!("disconnecting {other} to make room for new output {keep}");
+                    let _ = o.disconnect().await;
+                }
+            }
+        }
     }
 
     // ── speaker discovery ──
@@ -225,7 +360,13 @@ impl App {
 
     async fn allow_pairing(&self, adapter: &str, device: Address, code: Option<u32>) -> ReqResult<()> {
         let ok = if adapter == self.speaker.name() {
-            true // outgoing pairing we started from the UI
+            // Outgoing pairing we started from the UI, or a car pairing during the car window.
+            let mut rt = self.rt.lock().await;
+            let car = is_open(rt.car_until);
+            if car {
+                rt.car_candidate = Some(device);
+            }
+            rt.pairing_out || car
         } else if adapter == self.phone.name() {
             self.window_open().await
         } else {
@@ -245,12 +386,28 @@ impl App {
         }
     }
 
+    /// Legacy PIN pairing, used by older car stereos: answer only during the car window.
+    async fn pin_for(&self, adapter: &str, device: Address) -> ReqResult<String> {
+        let mut rt = self.rt.lock().await;
+        if adapter == self.speaker.name() && is_open(rt.car_until) {
+            info!("PIN pairing with {device} on {adapter}");
+            rt.car_candidate = Some(device);
+            Ok(rt.car_pin.clone())
+        } else {
+            warn!("PIN pairing rejected: {device} on {adapter}");
+            Err(ReqError::Rejected)
+        }
+    }
+
     async fn allow_service(&self, adapter: &str, device: Address) -> ReqResult<()> {
         let trusted = match self.adapter_by_name(adapter).and_then(|a| a.device(device).ok()) {
             Some(d) => d.is_trusted().await.unwrap_or(false),
             None => false,
         };
         if trusted || (adapter == self.phone.name() && self.window_open().await) {
+            Ok(())
+        } else if adapter == self.speaker.name() && self.car_window_open().await {
+            self.rt.lock().await.car_candidate = Some(device);
             Ok(())
         } else {
             warn!("service authorization rejected: {device} on {adapter}");
@@ -261,10 +418,15 @@ impl App {
     // ── speaker operations ──
 
     async fn speaker_op(&self, addr: Address, action: &str) -> Result<()> {
-        self.rt.lock().await.busy = true;
+        {
+            let mut rt = self.rt.lock().await;
+            rt.busy = true;
+            rt.pairing_out = matches!(action, "pair" | "output");
+        }
         let r = self.speaker_op_inner(addr, action).await;
         let mut rt = self.rt.lock().await;
         rt.busy = false;
+        rt.pairing_out = false;
         rt.last_error = r.as_ref().err().map(|e| format!("{action} {addr}: {e:#}"));
         r
     }
@@ -293,18 +455,7 @@ impl App {
             "output" => {
                 self.stop_scan().await;
                 self.reset_backoff().await;
-                // Free the speaker adapter: only one output should hold it.
-                for other in self.speaker.device_addresses().await.unwrap_or_default() {
-                    if other == addr {
-                        continue;
-                    }
-                    if let Ok(o) = self.speaker.device(other) {
-                        if o.is_connected().await.unwrap_or(false) {
-                            info!("disconnecting {other} to make room for new output {addr}");
-                            let _ = o.disconnect().await;
-                        }
-                    }
-                }
+                self.free_speaker_adapter(addr).await;
                 if !dev.is_paired().await.unwrap_or(false) {
                     tokio::time::timeout(t(40), dev.pair()).await.context("pairing timed out")??;
                 }
@@ -369,13 +520,24 @@ async fn background(app: Arc<App>) {
             }
         }
 
+        // A car stereo that paired during the car window becomes the output.
+        if app.car_window_open().await {
+            if let Some(car) = app.car_paired().await {
+                if let Err(e) = app.adopt_car(car).await {
+                    warn!("adopting car stereo {car}: {e:#}");
+                    app.rt.lock().await.last_error = Some(format!("car stereo {car}: {e:#}"));
+                }
+            }
+        }
+
         // Keepalive for the output speaker, every 10 s.
         if n.is_multiple_of(2) {
-            let (busy, scanning, wait) = {
+            let (busy, scanning, car_window, wait) = {
                 let rt = app.rt.lock().await;
-                (rt.busy, rt.scan_until.is_some(), matches!(rt.next_reconnect, Some(t) if t > Instant::now()))
+                (rt.busy, rt.scan_until.is_some(), is_open(rt.car_until), is_open(rt.next_reconnect))
             };
-            if busy || scanning {
+            // While a car is pairing, paging the old output would make us harder to find.
+            if busy || scanning || car_window {
                 continue;
             }
             if let Some(addr) = app.output().await {
@@ -422,7 +584,7 @@ async fn background(app: Arc<App>) {
 }
 
 async fn register_agent(session: &Session, app: &Arc<App>) -> Result<AgentHandle> {
-    let (a1, a2, a3) = (app.clone(), app.clone(), app.clone());
+    let (a1, a2, a3, a4) = (app.clone(), app.clone(), app.clone(), app.clone());
     let agent = Agent {
         request_default: true,
         request_confirmation: Some(Box::new(move |req: RequestConfirmation| {
@@ -436,6 +598,10 @@ async fn register_agent(session: &Session, app: &Arc<App>) -> Result<AgentHandle
         authorize_service: Some(Box::new(move |req: AuthorizeService| {
             let app = a3.clone();
             Box::pin(async move { app.allow_service(&req.adapter, req.device).await })
+        })),
+        request_pin_code: Some(Box::new(move |req: RequestPinCode| {
+            let app = a4.clone();
+            Box::pin(async move { app.pin_for(&req.adapter, req.device).await })
         })),
         ..Default::default()
     };
@@ -807,14 +973,17 @@ fn remaining(t: Option<Instant>) -> u64 {
 
 async fn api_state(State(app): State<Arc<App>>) -> ApiResult {
     let output = app.output().await;
-    let (window, scan, busy, last_error, failures, retry_in, code) = {
+    let (window, car, car_pin, scan, busy, last_error, failures, retry_in, code) = {
         let mut rt = app.rt.lock().await;
         if matches!(&rt.passkey, Some(c) if c.until <= Instant::now()) {
             rt.passkey = None;
         }
         let code = rt.passkey.as_ref().map(|c| (c.adapter.clone(), c.device, c.code, remaining(Some(c.until))));
+        let car = remaining(rt.car_until);
         (
             remaining(rt.window_until),
+            car,
+            (car > 0).then(|| rt.car_pin.clone()),
             remaining(rt.scan_until),
             rt.busy,
             rt.last_error.clone(),
@@ -842,7 +1011,8 @@ async fn api_state(State(app): State<Arc<App>>) -> ApiResult {
                 Some(d) => d.alias().await.ok(),
                 None => None,
             };
-            Some(json!({ "device": device.to_string(), "name": name, "code": format!("{code:06}"), "remaining": left }))
+            let side = if adapter == app.speaker.name() { "output" } else { "phone" };
+            Some(json!({ "device": device.to_string(), "name": name, "side": side, "code": format!("{code:06}"), "remaining": left }))
         }
         None => None,
     };
@@ -864,6 +1034,9 @@ async fn api_state(State(app): State<Arc<App>>) -> ApiResult {
         "phone_adapter": adapter_json(&app.phone).await,
         "speaker_adapter": adapter_json(&app.speaker).await,
         "pair_window_remaining": window,
+        "car_window_remaining": car,
+        "car_pin": car_pin,
+        "car_pin_default": app.cfg.car_pin,
         "scan_remaining": scan,
         "busy": busy,
         "last_error": last_error,
@@ -889,7 +1062,30 @@ async fn api_window_close(State(app): State<Arc<App>>) -> ApiResult {
     app.close_window().await?;
     ok()
 }
+#[derive(Deserialize, Default)]
+struct CarWindowBody {
+    /// PIN for cars that use legacy PIN pairing; defaults to BAM_CAR_PIN.
+    #[serde(default)]
+    pin: Option<String>,
+}
+/// Open the car pairing window. The JSON body is optional.
+async fn api_car_window_open(State(app): State<Arc<App>>, body: axum::body::Bytes) -> ApiResult {
+    let b: CarWindowBody = if body.iter().all(u8::is_ascii_whitespace) {
+        CarWindowBody::default()
+    } else {
+        serde_json::from_slice(&body).context("bad JSON body")?
+    };
+    app.open_car_window(b.pin.filter(|p| !p.trim().is_empty())).await?;
+    ok()
+}
+async fn api_car_window_close(State(app): State<Arc<App>>) -> ApiResult {
+    app.close_car_window().await?;
+    ok()
+}
 async fn api_scan(State(app): State<Arc<App>>) -> ApiResult {
+    if app.car_window_open().await {
+        app.close_car_window().await?; // can't look for speakers and be found by a car at once
+    }
     app.start_scan().await?;
     ok()
 }
@@ -1068,6 +1264,8 @@ async fn main() -> Result<()> {
         .route("/api/state", get(api_state))
         .route("/api/pair-window", post(api_window_open))
         .route("/api/pair-window/close", post(api_window_close))
+        .route("/api/car-window", post(api_car_window_open))
+        .route("/api/car-window/close", post(api_car_window_close))
         .route("/api/scan", post(api_scan))
         .route("/api/scan/stop", post(api_scan_stop))
         .route("/api/name", post(api_name))

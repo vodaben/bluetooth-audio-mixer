@@ -1,8 +1,8 @@
 # Bluetooth Audio Mixer
 
-Lets several phones play into one Bluetooth speaker at the same time, and take calls through it.
+Lets several phones play into one Bluetooth speaker or car stereo at the same time, and take calls through it.
 
-Most Bluetooth speakers accept audio from only one source at a time. Bluetooth Audio Mixer runs on a small Linux machine with two Bluetooth adapters. Phones pair with the first adapter as if it were a speaker. PipeWire mixes their streams, and the second adapter sends the mix to your real speaker. A web UI handles pairing, choosing the speaker, volume and settings.
+Most Bluetooth speakers accept audio from only one source at a time. Bluetooth Audio Mixer runs on a small Linux machine with two Bluetooth adapters. Phones pair with the first adapter as if it were a speaker. PipeWire mixes their streams, and the second adapter sends the mix to your real speaker or car stereo. A web UI handles pairing, choosing the speaker, volume and settings.
 
 ```
 Phone A ─┐  adapter 1 (phone side,               adapter 2 (speaker side)
@@ -17,6 +17,7 @@ It is a single Rust binary with the web page built in. It talks to BlueZ over D-
 
 - **Mixing.** Any number of phones stream at once. Each gets its own volume slider; the output's volume is the master.
 - **Calls.** Phones also see the mixer as a hands-free kit (HFP), so calls play through the speaker. The caller hears the output speaker's own mic if it has one, otherwise the PC's mic.
+- **Speakers or car stereos.** The mixer connects out to a speaker. A car stereo can also find it and pair with it the way it pairs with a phone.
 - **Pairing on demand.** The phone adapter is discoverable only during a 2-minute pairing window you open from the UI, and it shows the pairing code to compare with the phone.
 - **Self-healing output.** It keeps the chosen speaker connected, reconnecting with backoff when it drops, and keeps it the default output.
 - **No separate agent.** It runs its own BlueZ pairing agent, so no `bt-agent` or keepalive script is needed.
@@ -28,7 +29,7 @@ Each section is a card you can collapse; the header of each shows a one-line sta
 
 | Card | What it does |
 |---|---|
-| **Output speaker** | The current speaker, its codec and connection state. Connect, disconnect or unset it. Rename the output adapter (the name the speaker sees). |
+| **Output** | The current speaker or car stereo, its codec and connection state. Connect, disconnect or unset it. **Let a car find the mixer** opens a pairing window on the output adapter. Rename the output adapter (the name the speaker or car sees). |
 | **Phones** | **Pair a new phone** opens the pairing window and shows the pairing code. Set the discoverable name. Trust, disconnect or remove phones. |
 | **Find a speaker** | Scans on the speaker adapter. Pair, connect, **Use as output**, or unpair. |
 | **Mixer** | Master volume, plus volume and mute for each phone stream, with the codec in use. |
@@ -136,6 +137,23 @@ You can switch adapters later in **Advanced** without editing the env file.
 2. In **Phones**, press **Pair a new phone**, then pair from the phone's Bluetooth settings within two minutes. Check the code on the phone matches the one in the UI.
 3. On each phone, choose the mixer as the audio output and press play. Each phone gets its own slider in **Mixer**.
 
+### Car stereo
+
+A car stereo receives audio the way a speaker does, but it usually expects to find a phone, not to be found. There are two ways to pair:
+
+- **The car searches.** In **Output**, press **Let a car find the mixer**. For two minutes, the output adapter is discoverable under its adapter name. On the car, add a new phone or device and choose that name. If the car shows a code, check it matches the one in the UI. Older cars ask for a PIN, which is the one next to the button (default `0000`, or `BAM_CAR_PIN`); change it before opening the window if your car insists on its own. Once the car pairs, it becomes the output, and the mixer reconnects to it like a speaker.
+- **The mixer searches.** If the car can be made visible ("discoverable" or "pairing mode" in its Bluetooth menu), scan for it in **Find a speaker** and press **Use as output**.
+
+Some cars also connect as a hands-free kit. With **Auto** in **Microphone**, calls then use the car's own mic. If calls don't come through the car, choose **The PC's mic**.
+
+The output adapter announces itself with the device class from `/etc/bluetooth/main.conf`, which `setup-host.sh` sets to *Loudspeaker*. Some head units list only phones when they search. If yours doesn't show the mixer, try presenting the output adapter as a smartphone until bluetoothd next restarts, and open the window again:
+
+```bash
+sudo btmgmt --index <N> class 2 12   # N from hciN of the output adapter; major 2 = Phone, minor 12 = smartphone (3 << 2)
+```
+
+If that makes the car see it, please open an issue: the mixer could set this itself.
+
 ### Calls
 
 Calls on a paired phone come through the mixer automatically: you hear the caller on the speaker, and the caller hears the mic set in **Microphone → Mic for calls**.
@@ -165,6 +183,7 @@ Read from the env file.
 | `BAM_SPEAKER_ADAPTER` | — | MAC of the speaker-side adapter. Required unless chosen in **Advanced**. |
 | `BAM_PAIR_WINDOW_SECS` | `120` | Length of the phone pairing window, in seconds |
 | `BAM_SCAN_SECS` | `30` | Length of a speaker scan, in seconds |
+| `BAM_CAR_PIN` | `0000` | PIN offered to car stereos that use legacy PIN pairing, 1 to 16 letters or digits. The UI can override it for one pairing window. |
 | `BAM_STATE_FILE` | `/var/lib/bluetooth-audio-mixer/state.json` | Where settings from the web UI are saved. The user unit sets it to `~/.config/bluetooth-audio-mixer/state.json`. |
 
 ### Settings saved from the web UI
@@ -175,7 +194,7 @@ These live in the state file and are reapplied when the service starts.
 |---|---|---|
 | `output` | Find a speaker | MAC of the speaker to keep connected |
 | `name` | Phones | Phone adapter's discoverable name. Empty means the host's name. |
-| `output_name` | Output speaker | Output adapter's name |
+| `output_name` | Output | Output adapter's name |
 | `phone_adapter`, `speaker_adapter` | Advanced | Adapter choice. Overrides the env file; if a saved adapter is missing, the env file is used. |
 | `call_mic` | Microphone | `pc` or a PipeWire source name. Absent means **Auto**. |
 
@@ -190,7 +209,8 @@ The web UI uses a small JSON API, which you can script against. Every request ne
 | `GET /api/adapters` | All adapters and which ones are in use |
 | `POST /api/adapters` | `{"phone": MAC, "speaker": MAC}` saves the choice and restarts; both `null` goes back to the env file |
 | `POST /api/pair-window`, `/api/pair-window/close` | Open or close the pairing window |
-| `POST /api/scan`, `/api/scan/stop` | Start or stop a speaker scan |
+| `POST /api/car-window`, `/api/car-window/close` | Open or close the car pairing window. Optional body `{"pin": "1234"}` |
+| `POST /api/scan`, `/api/scan/stop` | Start or stop a speaker scan. Starting one closes the car pairing window. |
 | `POST /api/speaker/{mac}/{action}` | `pair`, `connect`, `disconnect`, `output` or `remove` |
 | `POST /api/phone/{mac}/{action}` | `trust`, `disconnect` or `remove` |
 | `POST /api/output/clear` | Unset the output speaker |
@@ -203,7 +223,7 @@ The web UI uses a small JSON API, which you can script against. Every request ne
 
 - The web UI uses HTTP Basic auth over plain HTTP. Keep it on your LAN, or put it behind a TLS reverse proxy before exposing it anywhere else.
 - POST requests need an `X-Requested-With` header, which blocks cross-site form posts.
-- New phones can pair only while the pairing window is open. During the window, pairing is accepted automatically, so compare the code shown in the UI with the one on the phone.
+- New phones can pair only while the pairing window is open. The output adapter accepts pairing only while you pair a speaker from the UI or while the car pairing window is open. During the window, pairing is accepted automatically, so compare the code shown in the UI with the one on the phone.
 - Bluetooth device names are untrusted input, and the UI escapes everything it shows.
 - The env file holds the password, so the deploy scripts make it readable only by the service user.
 
@@ -226,7 +246,9 @@ wpctl status                                    # PipeWire graph, run as the aud
 | Caller can't hear you | **Microphone** shows which mic is in use. If it says no mic is available, the PC has none that PipeWire can open (see *Dummy Output* above). |
 | Caller hears an echo | There's no echo cancellation. Use the speaker's own mic, or keep the PC's mic away from the speaker. |
 | `br-connection-key-missing` | The speaker forgot the pairing. Unpair it, then **Use as output** again. |
-| `Host is down` | The speaker is asleep, out of range or connected to another device. |
+| `Host is down` | The speaker is asleep, out of range or connected to another device. For a car, the ignition is off. |
+| The car doesn't list the mixer when it searches | Check the car pairing window is open. Some cars list only phones: see the `btmgmt class` test in *Car stereo*. |
+| The car says pairing failed | If it asked for a PIN, set the PIN next to **Let a car find the mixer** to the one the car expects, and try again. |
 
 ## Project layout
 
