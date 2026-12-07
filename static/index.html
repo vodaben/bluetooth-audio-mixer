@@ -339,7 +339,7 @@ function renderMic(s) {
   // Preference
   const sel = $("callmic");
   if (document.activeElement !== sel) {
-    const opts = [["auto", "Auto — the output speaker's mic if it has one, else the PC's"], ["pc", "The PC's mic"]]
+    const opts = [["auto", "Auto — the output speaker's mic if it has one (not a car's), else the PC's"], ["pc", "The PC's mic"]]
       .concat(pcMics.map((n) => [n.name, n.desc]));
     if (!opts.some(([v]) => v === s.call_mic)) opts.push([s.call_mic, `${s.call_mic} (not available)`]);
     sel.innerHTML = opts.map(([v, l]) => `<option value="${esc(v)}"${v === s.call_mic ? " selected" : ""}>${esc(l)}</option>`).join("");

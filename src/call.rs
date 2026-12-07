@@ -165,11 +165,24 @@ async fn set_speaker_profile(spk: Address, prefix: &str) -> Result<()> {
     Ok(())
 }
 
-/// The output speaker, if it is connected and offers a headset (mic) profile.
+/// Car stereos, by Bluetooth class: Audio/Video major class with the hands-free or car-audio
+/// minor class (a Tesla reports 0x240408, hands-free).
+fn is_car(class: u32) -> bool {
+    (class >> 8) & 0x1f == 0x04 && matches!((class >> 2) & 0x3f, 0x02 | 0x08)
+}
+
+/// The output speaker, if it is connected and offers a headset (mic) profile we can use.
+///
+/// Car stereos are left out: switched to their headset profile they want a real phone's call
+/// state, and play only a moment of the call before going silent. On A2DP they play the
+/// whole call, so the PC's mic is used instead.
 pub async fn speaker_with_mic(app: &App) -> Option<Address> {
     let spk = app.output().await?;
     let d = app.speaker.device(spk).ok()?;
     if !d.is_connected().await.unwrap_or(false) {
+        return None;
+    }
+    if d.class().await.ok().flatten().is_some_and(is_car) {
         return None;
     }
     let uuids = d.uuids().await.ok().flatten()?;

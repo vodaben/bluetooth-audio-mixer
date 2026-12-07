@@ -16,7 +16,7 @@ It is a single Rust binary with the web page built in. It talks to BlueZ over D-
 ## Features
 
 - **Mixing.** Any number of phones stream at once. Each gets its own volume slider; the output's volume is the master.
-- **Calls.** Phones also see the mixer as a hands-free kit (HFP), so calls play through the speaker. The caller hears the output speaker's own mic if it has one, otherwise the PC's mic.
+- **Calls.** Phones also see the mixer as a hands-free kit (HFP), so calls play through the speaker. The caller hears the output speaker's own mic if it has one, otherwise the PC's mic (always the PC's mic with a car stereo).
 - **Speakers or car stereos.** The mixer connects out to a speaker. A car stereo can also find it and pair with it the way it pairs with a phone.
 - **Pairing on demand.** The phone adapter is discoverable only during a 2-minute pairing window you open from the UI, and it shows the pairing code to compare with the phone.
 - **Self-healing output.** It keeps the chosen speaker connected, reconnecting with backoff when it drops, and keeps it the default output.
@@ -160,7 +160,7 @@ Calls on a paired phone come through the mixer automatically: you hear the calle
 
 | Setting | Mic the caller hears |
 |---|---|
-| **Auto** (default) | The output speaker's own mic, if it is connected and has one. Otherwise the PC's mic. |
+| **Auto** (default) | The output speaker's own mic, if it is connected and has one. Otherwise the PC's mic. Car stereos always use the PC's mic: switched to their call profile they play only a moment of the call, so they stay on A2DP. |
 | **The PC's mic** | Always the PC's mic |
 | A specific mic | That mic, or the PC's mic if it isn't available |
 
