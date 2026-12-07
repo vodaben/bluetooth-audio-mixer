@@ -8,6 +8,7 @@
 //! This service replaces `bt-agent` (pairing agent) and `bt-speaker` (keepalive).
 
 use std::{
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     path::PathBuf,
     sync::Arc,
@@ -133,6 +134,14 @@ struct Runtime {
     next_reconnect: Option<Instant>,
     /// Numeric-comparison code of the pairing in progress, so the UI can show it.
     passkey: Option<PairCode>,
+    /// Devices disconnected from the UI: not reconnected until they connect again on their own
+    /// or are connected (or chosen as output) from the UI.
+    held: HashSet<Address>,
+    /// Per-phone reconnect backoff: consecutive failures and when to try next.
+    phone_backoff: HashMap<Address, (u32, Instant)>,
+    /// A reconnect sweep is running (BlueZ pages one device at a time per adapter).
+    sweeping_outputs: bool,
+    sweeping_phones: bool,
 }
 
 fn is_open(until: Option<Instant>) -> bool {
@@ -435,9 +444,13 @@ impl App {
             }
             "connect" => {
                 self.reset_backoff().await;
+                self.rt.lock().await.held.remove(&addr);
                 tokio::time::timeout(t(25), dev.connect()).await.context("connect timed out")??;
             }
-            "disconnect" => dev.disconnect().await?,
+            "disconnect" => {
+                self.rt.lock().await.held.insert(addr);
+                dev.disconnect().await?
+            }
             "remove" => {
                 if self.output().await == Some(addr) {
                     self.persisted.lock().await.output = None;
@@ -448,6 +461,7 @@ impl App {
             "output" => {
                 self.stop_scan().await;
                 self.reset_backoff().await;
+                self.rt.lock().await.held.remove(&addr);
                 self.free_speaker_adapter(addr).await;
                 if !dev.is_paired().await.unwrap_or(false) {
                     tokio::time::timeout(t(40), dev.pair()).await.context("pairing timed out")??;
@@ -475,7 +489,10 @@ impl App {
     async fn phone_op(&self, addr: Address, action: &str) -> Result<()> {
         let dev = self.phone.device(addr)?;
         match action {
-            "disconnect" => dev.disconnect().await?,
+            "disconnect" => {
+                self.rt.lock().await.held.insert(addr);
+                dev.disconnect().await?
+            }
             "trust" => dev.set_trusted(true).await?,
             "remove" => self.phone.remove_device(addr).await?,
             other => return Err(anyhow!("unknown action {other}")),
@@ -523,57 +540,157 @@ async fn background(app: Arc<App>) {
             }
         }
 
-        // Keepalive for the output speaker, every 10 s.
+        // Phones, every 30 s: reach out to paired phones that aren't connected.
+        if n.is_multiple_of(6) {
+            let mut rt = app.rt.lock().await;
+            if !rt.sweeping_phones {
+                rt.sweeping_phones = true;
+                tokio::spawn(sweep_phones(app.clone()));
+            }
+        }
+
+        // Outputs, every 10 s: keep one paired output connected; the first one that connects wins.
         if n.is_multiple_of(2) {
-            let (busy, scanning, car_window, wait) = {
+            let (busy, scanning, car_window, sweeping, wait) = {
                 let rt = app.rt.lock().await;
-                (rt.busy, rt.scan_until.is_some(), is_open(rt.car_until), is_open(rt.next_reconnect))
+                (rt.busy, rt.scan_until.is_some(), is_open(rt.car_until), rt.sweeping_outputs, is_open(rt.next_reconnect))
             };
-            // While a car is pairing, paging the old output would make us harder to find.
-            if busy || scanning || car_window {
+            // While a car is pairing, paging outputs would make us harder to find.
+            if busy || scanning || car_window || sweeping {
                 continue;
             }
-            if let Some(addr) = app.output().await {
-                if let Ok(d) = app.speaker.device(addr) {
-                    if d.is_paired().await.unwrap_or(false) {
-                        if !d.is_connected().await.unwrap_or(true) {
-                            if wait {
-                                continue;
-                            }
-                            let result = match tokio::time::timeout(Duration::from_secs(15), d.connect()).await {
-                                Ok(Ok(())) => Ok(()),
-                                Ok(Err(e)) => Err(e.to_string()),
-                                Err(_) => Err("timed out".to_string()),
-                            };
-                            let mut rt = app.rt.lock().await;
-                            match result {
-                                Ok(()) => {
-                                    info!("reconnected output {addr}");
-                                    rt.reconnect_failures = 0;
-                                    rt.next_reconnect = None;
-                                }
-                                Err(e) => {
-                                    rt.reconnect_failures += 1;
-                                    let secs = (10u64 << rt.reconnect_failures.min(4)).min(120);
-                                    rt.next_reconnect = Some(Instant::now() + Duration::from_secs(secs));
-                                    warn!("reconnect {addr} failed ({e}); attempt {} — next try in {secs}s", rt.reconnect_failures);
-                                }
-                            }
-                        } else {
-                            {
-                                let mut rt = app.rt.lock().await;
-                                rt.reconnect_failures = 0;
-                                rt.next_reconnect = None;
-                            }
-                            if let Err(e) = ensure_default_sink(addr).await {
-                                warn!("default sink: {e:#}");
-                            }
-                        }
+            match connected_output(&app).await {
+                Some(addr) => {
+                    if app.output().await != Some(addr) {
+                        info!("output is now {addr}, the first paired output that connected");
+                        app.persisted.lock().await.output = Some(addr.to_string());
+                        app.save().await;
+                        app.free_speaker_adapter(addr).await;
+                    }
+                    app.reset_backoff().await;
+                    if let Err(e) = ensure_default_sink(addr).await {
+                        warn!("default sink: {e:#}");
                     }
                 }
+                None if !wait => {
+                    app.rt.lock().await.sweeping_outputs = true;
+                    tokio::spawn(sweep_outputs(app.clone()));
+                }
+                None => {}
             }
         }
     }
+}
+
+/// Whether a device offers an A2DP sink (can play our mix). Unknown service lists count as yes.
+async fn is_audio_sink(d: &bluer::Device) -> bool {
+    d.uuids().await.ok().flatten().is_none_or(|u| u.contains(&A2DP_SINK))
+}
+
+/// The connected output: the chosen one if it is connected, else any connected paired output.
+/// A held device that connected on its own is released.
+async fn connected_output(app: &App) -> Option<Address> {
+    let chosen = app.output().await;
+    let mut found = None;
+    for a in app.paired_on_speaker().await {
+        let Ok(d) = app.speaker.device(a) else { continue };
+        if !d.is_connected().await.unwrap_or(false) || !is_audio_sink(&d).await {
+            continue;
+        }
+        app.rt.lock().await.held.remove(&a);
+        if Some(a) == chosen {
+            return Some(a);
+        }
+        found.get_or_insert(a);
+    }
+    found
+}
+
+/// Try each paired output in turn (the chosen one first) until one connects.
+async fn sweep_outputs(app: Arc<App>) {
+    let chosen = app.output().await;
+    let held = app.rt.lock().await.held.clone();
+    let mut tries = Vec::new();
+    for a in app.paired_on_speaker().await {
+        if held.contains(&a) {
+            continue;
+        }
+        if let Ok(d) = app.speaker.device(a) {
+            if is_audio_sink(&d).await {
+                tries.push((Some(a) != chosen, a, d));
+            }
+        }
+    }
+    tries.sort_by_key(|t| (t.0, t.1));
+    let mut errors = Vec::new();
+    let mut connected = None;
+    for (_, a, d) in tries {
+        // A manual operation or scan started meanwhile: leave the adapter to it.
+        if app.rt.lock().await.busy {
+            break;
+        }
+        match tokio::time::timeout(Duration::from_secs(15), d.connect()).await {
+            Ok(Ok(())) => {
+                connected = Some(a);
+                break;
+            }
+            Ok(Err(e)) => errors.push(format!("{a}: {e}")),
+            Err(_) => errors.push(format!("{a}: timed out")),
+        }
+    }
+    let mut rt = app.rt.lock().await;
+    rt.sweeping_outputs = false;
+    match connected {
+        Some(a) => {
+            info!("connected output {a}");
+            rt.reconnect_failures = 0;
+            rt.next_reconnect = None;
+        }
+        None if !errors.is_empty() => {
+            rt.reconnect_failures += 1;
+            let secs = (10u64 << rt.reconnect_failures.min(4)).min(120);
+            rt.next_reconnect = Some(Instant::now() + Duration::from_secs(secs));
+            warn!("no paired output connected ({}); attempt {} — next try in {secs}s", errors.join("; "), rt.reconnect_failures);
+        }
+        None => {}
+    }
+}
+
+/// Connect paired phones that aren't connected, one at a time, each with its own backoff
+/// (30 s doubling to 10 min) so phones out of range aren't paged constantly.
+async fn sweep_phones(app: Arc<App>) {
+    for a in app.phone.device_addresses().await.unwrap_or_default() {
+        let Ok(d) = app.phone.device(a) else { continue };
+        if !d.is_paired().await.unwrap_or(false) {
+            continue;
+        }
+        if d.is_connected().await.unwrap_or(false) {
+            let mut rt = app.rt.lock().await;
+            rt.held.remove(&a);
+            rt.phone_backoff.remove(&a);
+            continue;
+        }
+        {
+            let rt = app.rt.lock().await;
+            if rt.held.contains(&a) || rt.phone_backoff.get(&a).is_some_and(|b| Instant::now() < b.1) {
+                continue;
+            }
+        }
+        let ok = matches!(tokio::time::timeout(Duration::from_secs(10), d.connect()).await, Ok(Ok(())));
+        let mut rt = app.rt.lock().await;
+        if ok {
+            info!("connected phone {a}");
+            rt.phone_backoff.remove(&a);
+        } else {
+            let failures = rt.phone_backoff.get(&a).map_or(0, |b| b.0) + 1;
+            let secs = (30u64 << failures.min(5)).min(600);
+            rt.phone_backoff.insert(a, (failures, Instant::now() + Duration::from_secs(secs)));
+            if failures == 1 {
+                info!("phone {a} not reachable; will keep trying");
+            }
+        }
+    }
+    app.rt.lock().await.sweeping_phones = false;
 }
 
 async fn register_agent(session: &Session, app: &Arc<App>) -> Result<AgentHandle> {

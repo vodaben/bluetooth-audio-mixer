@@ -18,7 +18,7 @@ It is a single Rust binary with the web page built in. It talks to BlueZ over D-
 - **Music only.** The mixer offers only A2DP, not the hands-free profile, so phones keep calls on the handset.
 - **Speakers or car stereos.** The mixer connects out to a speaker. A car stereo can also find it and pair with it the way it pairs with a phone.
 - **Pairing on demand.** The phone adapter is discoverable only during a 2-minute pairing window you open from the UI, and it shows the pairing code to compare with the phone.
-- **Self-healing output.** It keeps the chosen speaker connected, reconnecting with backoff when it drops, and keeps it the default output.
+- **Keeps everything connected.** It keeps trying every paired output (speaker or car stereo) until one connects; the first one that connects becomes the output and the default. It also reaches out to every paired phone that isn't connected, each with its own backoff (30 s up to 10 min) so phones out of range aren't paged constantly. A device you disconnect from the UI is left alone until it connects again, or you connect it or choose it as the output.
 - **No separate agent.** It runs its own BlueZ pairing agent, so no `bt-agent` or keepalive script is needed.
 - **Runs headless.** Works with nobody logged in, after the one-time host setup.
 
