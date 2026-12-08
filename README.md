@@ -29,8 +29,8 @@ Each section is a card you can collapse; the header of each shows a one-line sta
 
 | Card | What it does |
 |---|---|
-| **Output** | The current speaker or car stereo, its codec and connection state. Connect, disconnect or unset it. **Let a car find the mixer** opens a pairing window on the output adapter. Rename the output adapter (the name the speaker or car sees). |
-| **Phones** | **Pair a new phone** opens the pairing window and shows the pairing code. Set the discoverable name. Trust, disconnect or remove phones. **Contacts for the car** picks the phone whose contacts and recent calls the car gets. |
+| **Output** | The current speaker or car stereo, its codec and connection state. Connect, disconnect or unset it. **Codec** picks the codec for the output link from the ones the speaker offers (SBC has the least delay, AAC usually sounds a little better), or Auto. **Let a car find the mixer** opens a pairing window on the output adapter. Rename the output adapter (the name the speaker or car sees). |
+| **Phones** | **Pair a new phone** opens the pairing window and shows the pairing code. Set the discoverable name. **Codec** offers phones AAC or SBC, or SBC only for less delay; changing it restarts WirePlumber, and SBC only applies to the output link too. Trust, disconnect or remove phones. **Contacts for the car** picks the phone whose contacts and recent calls the car gets. |
 | **Find a speaker** | Scans on the speaker adapter. Pair, connect, **Use as output**, or unpair. |
 | **Mixer** | Master volume, plus volume and mute for each phone stream, with the codec in use. |
 | **Advanced** | Choose which adapter faces the phones and which faces the speaker, or swap them. Saving restarts the mixer. |
@@ -52,6 +52,12 @@ Each section is a card you can collapse; the header of each shows a one-line sta
 - `wpctl` and `pw-dump`, which ship with PipeWire and WirePlumber.
 
 Tested on Ubuntu 26.04 Desktop (PipeWire 1.6, WirePlumber 0.5.13, BlueZ 5.85) and Proxmox VE 9 (Debian 13).
+
+## Download
+
+Each [GitHub release](https://github.com/vodaben/bluetooth-audio-mixer/releases) has prebuilt archives for 64-bit x86 (`linux-amd64`) and 64-bit ARM such as a Raspberry Pi 4 or 5 (`linux-arm64`). They need glibc 2.30 or newer (Debian 11+, Ubuntu 20.04+, Raspberry Pi OS bullseye+) and `libdbus-1-3`. Each archive holds the binary at `dist/bluetooth-audio-mixer` with the `deploy/` scripts beside it, so the install steps below work from the unpacked folder without building.
+
+To make a release, push a tag such as `v0.2.0`. The `Release` workflow builds both archives with `deploy/package-release.sh` and publishes them.
 
 ## Build
 
