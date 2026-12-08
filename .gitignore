@@ -4,3 +4,4 @@
 !deploy/env.example
 .claude/
 .DS_Store
+/release/

@@ -1,0 +1,49 @@
+name: Release
+
+# Push a tag like v0.1.0 to build linux amd64 and arm64 archives and publish them as a GitHub release.
+# Or run it by hand from the Actions tab and give an existing tag.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to release, e.g. v0.1.0"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Install cross-build dependencies
+        run: |
+          sudo dpkg --add-architecture arm64
+          sudo sed -i 's/^Types: deb$/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
+          printf '%s\n' 'Types: deb' 'URIs: http://ports.ubuntu.com/ubuntu-ports' \
+            'Suites: noble noble-updates noble-security' 'Components: main' \
+            'Architectures: arm64' 'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
+            | sudo tee /etc/apt/sources.list.d/ports.sources
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pkg-config libdbus-1-dev libdbus-1-dev:arm64
+          rustup update stable
+          rustup target add aarch64-unknown-linux-gnu
+          pip install ziglang cargo-zigbuild
+
+      - name: Build archives
+        run: ./deploy/package-release.sh "$TAG"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" release/* --verify-tag --title "$TAG" --generate-notes \
+            || gh release upload "$TAG" release/* --clobber

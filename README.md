@@ -52,6 +52,12 @@ Each section is a card you can collapse; the header of each shows a one-line sta
 
 Tested on Ubuntu 26.04 Desktop (PipeWire 1.6, WirePlumber 0.5.13, BlueZ 5.85) and Proxmox VE 9 (Debian 13).
 
+## Download
+
+Each [GitHub release](https://github.com/vodaben/bluetooth-audio-mixer/releases) has prebuilt archives for 64-bit x86 (`linux-amd64`) and 64-bit ARM such as a Raspberry Pi 4 or 5 (`linux-arm64`). They need glibc 2.30 or newer (Debian 11+, Ubuntu 20.04+, Raspberry Pi OS bullseye+) and `libdbus-1-3`. Each archive holds the binary at `dist/bluetooth-audio-mixer` with the `deploy/` scripts beside it, so the install steps below work from the unpacked folder without building.
+
+To make a release, push a tag such as `v0.2.0`. The `Release` workflow builds both archives with `deploy/package-release.sh` and publishes them.
+
 ## Build
 
 The binary links against `libdbus`, so build it on Linux x86_64. You need Rust (edition 2024), `pkg-config` and `libdbus-1-dev`.
