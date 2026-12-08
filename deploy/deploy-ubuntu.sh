@@ -5,6 +5,7 @@ set -euo pipefail
 HOST="${1:?usage: $0 <user>@<host> [path/to/binary]}"
 BIN="${2:-dist/bluetooth-audio-mixer}"
 # Set SSH_OPTS to pass extra options, e.g. SSH_OPTS="-i $HOME/.ssh/mykey"
+# Set CALLS=1 to install the call relay's WirePlumber config (experimental, see docs/calls.md).
 read -r -a EXTRA <<<"${SSH_OPTS:-}"
 SSH=(ssh ${EXTRA[@]+"${EXTRA[@]}"})
 SCP=(scp ${EXTRA[@]+"${EXTRA[@]}"})
@@ -12,7 +13,9 @@ cd "$(dirname "$0")/.."
 
 "${SSH[@]}" "$HOST" 'mkdir -p ~/.local/bin ~/.config/systemd/user ~/.config/bluetooth-audio-mixer ~/.config/pipewire/pipewire.conf.d ~/.config/wireplumber/wireplumber.conf.d'
 "${SCP[@]}" deploy/user-config/10-lowlatency.conf "$HOST:.config/pipewire/pipewire.conf.d/10-lowlatency.conf.new"
-"${SCP[@]}" deploy/user-config/51-bt-mixer.conf "$HOST:.config/wireplumber/wireplumber.conf.d/51-bt-mixer.conf.new"
+WP_CONF=deploy/user-config/51-bt-mixer.conf
+[ "${CALLS:-}" = 1 ] && WP_CONF=deploy/calls/51-bt-mixer.conf
+"${SCP[@]}" "$WP_CONF" "$HOST:.config/wireplumber/wireplumber.conf.d/51-bt-mixer.conf.new"
 "${SCP[@]}" "$BIN" "$HOST:.local/bin/bluetooth-audio-mixer.new"
 "${SCP[@]}" deploy/bluetooth-audio-mixer.user.service "$HOST:.config/systemd/user/bluetooth-audio-mixer.service"
 "${SCP[@]}" deploy/env.example "$HOST:.config/bluetooth-audio-mixer/env.example"

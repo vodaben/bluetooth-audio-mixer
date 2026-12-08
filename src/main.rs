@@ -37,6 +37,8 @@ use serde_json::{json, Value};
 use tokio::{process::Command, sync::Mutex, task::JoinHandle};
 use tracing::{error, info, warn};
 
+mod hfp;
+
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const A2DP_SINK: Uuid = Uuid::from_u128(0x0000110b_0000_1000_8000_00805f9b34fb);
 const CSRF_HEADER: &str = "x-requested-with";
@@ -1288,6 +1290,11 @@ async fn pick_adapter(session: &Session, role: &str, saved: Option<&str>, env: O
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_target(false).with_ansi(false).without_time().init(); // journald adds timestamps
+    if std::env::args().nth(1).as_deref() == Some("--call-relay-only") {
+        // Diagnostics: only the D-Bus side of the call relay, without Bluetooth or the web UI.
+        hfp::start(None).await?;
+        return std::future::pending().await;
+    }
     let cfg = Config::from_env()?;
 
     let session = Session::new().await.context("connecting to bluetoothd")?;
@@ -1321,6 +1328,12 @@ async fn main() -> Result<()> {
     let app = Arc::new(App { cfg, session: session.clone(), phone, speaker, persisted: Mutex::new(persisted), rt: Mutex::new(Runtime::default()), started: Instant::now() });
     let _agent = register_agent(&session, &app).await.context("registering pairing agent")?;
     tokio::spawn(background(app.clone()));
+    if std::env::var("BAM_CALL_RELAY").is_ok_and(|v| v == "1" || v == "true") {
+        // Prototype: a failure here leaves music working and shows in GET /api/calls.
+        if let Err(e) = hfp::start(Some(app.clone())).await {
+            error!("call relay not started: {e:#}");
+        }
+    }
 
     let api = Router::new()
         .route("/", get(|| async { Html(INDEX_HTML) }))
@@ -1333,6 +1346,7 @@ async fn main() -> Result<()> {
         .route("/api/scan/stop", post(api_scan_stop))
         .route("/api/name", post(api_name))
         .route("/api/system", get(api_system))
+        .route("/api/calls", get(|| async { Json(json!({ "enabled": hfp::status().is_some(), "relay": hfp::status() })) }))
         .route("/api/adapters", get(api_adapters).post(api_adapters_set))
         .route("/api/output/clear", post(api_output_clear))
         .route("/api/speaker/{addr}/{action}", post(api_speaker))

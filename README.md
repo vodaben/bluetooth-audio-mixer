@@ -16,6 +16,7 @@ It is a single Rust binary with the web page built in. It talks to BlueZ over D-
 
 - **Mixing.** Any number of phones stream at once. Each gets its own volume slider; the output's volume is the master.
 - **Music only.** The mixer offers only A2DP, not the hands-free profile, so phones keep calls on the handset.
+- **Calls through the car (experimental, off by default).** With `BAM_CALL_RELAY=1`, a phone's calls play on the car stereo, use the car's mic, and can be answered, hung up and dialled from the car. See [docs/calls.md](docs/calls.md).
 - **Speakers or car stereos.** The mixer connects out to a speaker. A car stereo can also find it and pair with it the way it pairs with a phone.
 - **Pairing on demand.** The phone adapter is discoverable only during a 2-minute pairing window you open from the UI, and it shows the pairing code to compare with the phone.
 - **Keeps everything connected.** It keeps trying every paired output (speaker or car stereo) until one connects; the first one that connects becomes the output and the default. It also reaches out to every paired phone that isn't connected, each with its own backoff (30 s up to 10 min) so phones out of range aren't paged constantly. A device you disconnect from the UI is left alone until it connects again, or you connect it or choose it as the output.
@@ -164,6 +165,7 @@ Read from the env file.
 | `BAM_PAIR_WINDOW_SECS` | `120` | Length of the phone pairing window, in seconds |
 | `BAM_SCAN_SECS` | `30` | Length of a speaker scan, in seconds |
 | `BAM_CAR_PIN` | `0000` | PIN offered to car stereos that use legacy PIN pairing, 1 to 16 letters or digits. The UI can override it for one pairing window. |
+| `BAM_CALL_RELAY` | off | `1` turns on the experimental call relay. See [docs/calls.md](docs/calls.md). |
 | `BAM_STATE_FILE` | `/var/lib/bluetooth-audio-mixer/state.json` | Where settings from the web UI are saved. The user unit sets it to `~/.config/bluetooth-audio-mixer/state.json`. |
 
 ### Settings saved from the web UI
@@ -185,6 +187,7 @@ The web UI uses a small JSON API, which you can script against. Every request ne
 |---|---|
 | `GET /api/state` | Everything the UI shows: adapters, phones, speakers, mixer, pairing code |
 | `GET /api/system` | Adapter hardware and profiles, software versions, host details |
+| `GET /api/calls` | Call relay status and the calls it mirrors |
 | `GET /api/adapters` | All adapters and which ones are in use |
 | `POST /api/adapters` | `{"phone": MAC, "speaker": MAC}` saves the choice and restarts; both `null` goes back to the env file |
 | `POST /api/pair-window`, `/api/pair-window/close` | Open or close the pairing window |
@@ -229,9 +232,13 @@ wpctl status                                    # PipeWire graph, run as the aud
 
 ```
 src/main.rs          service: config, BlueZ agent, keepalive, PipeWire, HTTP API
+src/hfp.rs           experimental call relay (phone calls to the car stereo)
 static/index.html    the web UI, built into the binary
 deploy/              build and deploy scripts, systemd units, host setup, env example
 deploy/user-config/  PipeWire and WirePlumber drop-ins
+deploy/calls/        call relay setup and WirePlumber config
+tests/call-relay/    call relay test against mock D-Bus services
+docs/calls.md        call relay: feasibility, design, how to try it
 ```
 
 ## License
