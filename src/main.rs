@@ -37,6 +37,7 @@ use serde_json::{json, Value};
 use tokio::{process::Command, sync::Mutex, task::JoinHandle};
 use tracing::{error, info, warn};
 
+mod contacts;
 mod hfp;
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
@@ -109,6 +110,9 @@ struct Persisted {
     phone_adapter: Option<String>,
     #[serde(default)]
     speaker_adapter: Option<String>,
+    /// MAC of the phone whose contacts and call history the car gets. None: the car gets none.
+    #[serde(default)]
+    contacts_phone: Option<String>,
 }
 
 #[derive(Default)]
@@ -403,7 +407,12 @@ impl App {
         }
     }
 
-    async fn allow_service(&self, adapter: &str, device: Address) -> ReqResult<()> {
+    async fn allow_service(&self, adapter: &str, device: Address, service: Uuid) -> ReqResult<()> {
+        // The contacts copy is for the car only: phones must not read another phone's contacts.
+        if service == contacts::PBAP_PSE && adapter != self.speaker.name() {
+            warn!("contacts request rejected: {device} on {adapter} is not on the output adapter");
+            return Err(ReqError::Rejected);
+        }
         let trusted = match self.adapter_by_name(adapter).and_then(|a| a.device(device).ok()) {
             Some(d) => d.is_trusted().await.unwrap_or(false),
             None => false,
@@ -496,7 +505,16 @@ impl App {
                 dev.disconnect().await?
             }
             "trust" => dev.set_trusted(true).await?,
-            "remove" => self.phone.remove_device(addr).await?,
+            "remove" => {
+                self.phone.remove_device(addr).await?;
+                let mut p = self.persisted.lock().await;
+                if p.contacts_phone.as_deref() == Some(&addr.to_string()) {
+                    p.contacts_phone = None;
+                    drop(p);
+                    self.save().await;
+                    contacts::clear().await;
+                }
+            }
             other => return Err(anyhow!("unknown action {other}")),
         }
         Ok(())
@@ -531,6 +549,8 @@ async fn background(app: Arc<App>) {
                 }
             }
         }
+
+        contacts::tick(&app, false).await;
 
         // A car stereo that paired during the car window becomes the output.
         if app.car_window_open().await {
@@ -709,7 +729,7 @@ async fn register_agent(session: &Session, app: &Arc<App>) -> Result<AgentHandle
         })),
         authorize_service: Some(Box::new(move |req: AuthorizeService| {
             let app = a3.clone();
-            Box::pin(async move { app.allow_service(&req.adapter, req.device).await })
+            Box::pin(async move { app.allow_service(&req.adapter, req.device, req.service).await })
         })),
         request_pin_code: Some(Box::new(move |req: RequestPinCode| {
             let app = a4.clone();
@@ -1128,6 +1148,7 @@ async fn api_state(State(app): State<Arc<App>>) -> ApiResult {
         "reconnect_in": retry_in,
         "pairing": pairing,
         "phones": phones,
+        "contacts": json!({ "phone": app.persisted.lock().await.contacts_phone, "status": contacts::status() }),
         "speakers": speakers,
         "mixer": mixer,
         "mixer_error": mixer_error,
@@ -1213,6 +1234,42 @@ async fn api_speaker(State(app): State<Arc<App>>, Path((addr, action)): Path<(St
     app.speaker_op(parse_addr(&addr)?, &action).await?;
     ok()
 }
+#[derive(Deserialize)]
+struct ContactsBody {
+    /// A paired phone's MAC, or null for none.
+    phone: Option<String>,
+}
+
+/// Choose the phone whose contacts and call history the car gets.
+async fn api_contacts(State(app): State<Arc<App>>, Json(b): Json<ContactsBody>) -> ApiResult {
+    let phone = match b.phone.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => {
+            let a = parse_addr(s)?;
+            let paired = match app.phone.device(a) {
+                Ok(d) => d.is_paired().await.unwrap_or(false),
+                Err(_) => false,
+            };
+            if !paired {
+                return Err(anyhow!("{a} is not a paired phone").into());
+            }
+            Some(a)
+        }
+        None => None,
+    };
+    app.persisted.lock().await.contacts_phone = phone.map(|a| a.to_string());
+    app.save().await;
+    match phone {
+        Some(_) => contacts::tick(&app, true).await,
+        None => contacts::clear().await,
+    }
+    ok()
+}
+
+async fn api_contacts_sync(State(app): State<Arc<App>>) -> ApiResult {
+    contacts::tick(&app, true).await;
+    ok()
+}
+
 async fn api_phone(State(app): State<Arc<App>>, Path((addr, action)): Path<(String, String)>) -> ApiResult {
     app.phone_op(parse_addr(&addr)?, &action).await?;
     ok()
@@ -1290,6 +1347,14 @@ async fn pick_adapter(session: &Session, role: &str, saved: Option<&str>, env: O
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_target(false).with_ansi(false).without_time().init(); // journald adds timestamps
+    // obexd (contacts) and PipeWire's Telephony service (calls) are on the session bus. A user
+    // service has its address; a system unit running as the audio user may not.
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+        let uid = std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap_or(1000);
+        let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{uid}"));
+        // SAFETY: at startup; nothing else reads the environment concurrently.
+        unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={dir}/bus")) };
+    }
     if std::env::args().nth(1).as_deref() == Some("--call-relay-only") {
         // Diagnostics: only the D-Bus side of the call relay, without Bluetooth or the web UI.
         hfp::start(None).await?;
@@ -1351,6 +1416,8 @@ async fn main() -> Result<()> {
         .route("/api/output/clear", post(api_output_clear))
         .route("/api/speaker/{addr}/{action}", post(api_speaker))
         .route("/api/phone/{addr}/{action}", post(api_phone))
+        .route("/api/contacts", post(api_contacts))
+        .route("/api/contacts/sync", post(api_contacts_sync))
         .route("/api/node/{id}/volume", post(api_volume))
         .route("/api/node/{id}/mute", post(api_mute))
         .route("/api/node/{id}/default", post(api_default))

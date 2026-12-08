@@ -112,6 +112,12 @@
       <button type="button" class="namereset" title="Use the host's name">Reset</button>
     </form>
     <div id="phones"></div>
+    <div class="bar">
+      <label class="meta" for="contacts-phone">Contacts for the car</label>
+      <select id="contacts-phone"></select>
+      <button type="button" id="contacts-sync">Copy now</button>
+    </div>
+    <div class="meta" id="contacts-status"></div>
   </div>
   </details>
 
@@ -262,6 +268,21 @@ function render(s) {
       }).join("")
     : `<div class="empty">No phones paired yet.</div>`;
 
+  // Contacts for the car
+  const cs = $("contacts-phone"), c = s.contacts || {}, st = c.status || {};
+  if (document.activeElement !== cs) {
+    cs.innerHTML = `<option value="">None</option>` + s.phones
+      .map((d) => `<option value="${esc(d.addr)}">${esc(d.alias || d.name || d.addr)}</option>`).join("");
+    cs.value = c.phone || "";
+  }
+  $("contacts-sync").hidden = !c.phone;
+  $("contacts-status").textContent = !c.phone
+    ? "The car gets no contacts or recent calls."
+    : st.syncing ? "Copying contacts from the phone…"
+    : st.error ? `Couldn't copy: ${st.error}`
+    : st.synced_at ? `The car gets ${st.contacts} contacts and ${st.calls} recent calls, copied ${new Date(st.synced_at * 1000).toLocaleString()}.`
+    : "Copies when the phone connects.";
+
   // Scan
   const sc = s.scan_remaining;
   $("scanbar").innerHTML = sc > 0
@@ -351,6 +372,11 @@ $("carform").addEventListener("submit", (e) => {
   if (pin && !/^[A-Za-z0-9]{1,16}$/.test(pin)) return toast("A PIN is 1 to 16 letters or digits");
   post("/api/car-window", { pin: pin || null }, e.submitter).catch(() => {});
 });
+
+$("contacts-phone").addEventListener("change", (e) => {
+  post("/api/contacts", { phone: e.target.value || null }, e.target).then(() => e.target.blur()).catch(() => {});
+});
+$("contacts-sync").addEventListener("click", (e) => post("/api/contacts/sync", null, e.target).catch(() => {}));
 
 let volTimer = null;
 document.addEventListener("input", (e) => {

@@ -384,12 +384,6 @@ fn build_crossroads(relay: &Arc<Relay>, cr: &mut Crossroads) -> (IfaceToken<()>,
 /// Starts the relay: owns the ModemManager name and mirrors the phone's calls every 300 ms.
 /// Without `app` (`--call-relay-only`, for testing the D-Bus side) no audio is routed.
 pub async fn start(app: Option<Arc<App>>) -> Result<Arc<Relay>> {
-    // A user service has DBUS_SESSION_BUS_ADDRESS; a system unit running as the audio user may not.
-    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
-        let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{}", my_uid()));
-        // SAFETY: called once at startup, before other threads read the environment.
-        unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={dir}/bus")) };
-    }
     let (res, system) = dbus_tokio::connection::new_system_sync().context("connecting to the system bus")?;
     tokio::spawn(async move { error!("call relay: system bus lost: {}", res.await) });
     let (res, session) = dbus_tokio::connection::new_session_sync().context("connecting to the session bus (PipeWire's Telephony service lives there)")?;
@@ -501,9 +495,6 @@ pub fn status() -> Option<Status> {
     RELAY.get().map(|r| r.status())
 }
 
-fn my_uid() -> u32 {
-    std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap_or(1000)
-}
 
 // ── PipeWire side: the car's profile and the default sink/source ──
 

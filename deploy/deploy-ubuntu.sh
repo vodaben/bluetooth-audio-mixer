@@ -19,8 +19,9 @@ WP_CONF=deploy/user-config/51-bt-mixer.conf
 "${SCP[@]}" "$BIN" "$HOST:.local/bin/bluetooth-audio-mixer.new"
 "${SCP[@]}" deploy/bluetooth-audio-mixer.user.service "$HOST:.config/systemd/user/bluetooth-audio-mixer.service"
 "${SCP[@]}" deploy/env.example "$HOST:.config/bluetooth-audio-mixer/env.example"
-"${SSH[@]}" "$HOST" 'bash -s' <<'REMOTE'
+"${SSH[@]}" "$HOST" "bash -s -- '${CALLS:-}'" <<'REMOTE'
 set -euo pipefail
+CALLS="${1:-}"
 mv -f ~/.local/bin/bluetooth-audio-mixer.new ~/.local/bin/bluetooth-audio-mixer
 chmod 0755 ~/.local/bin/bluetooth-audio-mixer
 ENV=~/.config/bluetooth-audio-mixer/env
@@ -40,6 +41,15 @@ if [ -n "$AUDIO_CHANGED" ]; then
   systemctl --user restart pipewire wireplumber
 fi
 systemctl --user daemon-reload
+if [ "$CALLS" = 1 ]; then
+  # Contacts for the car: obexd must run all the time so the car finds its contacts service.
+  if systemctl --user cat obex.service >/dev/null 2>&1; then
+    systemctl --user add-wants default.target obex.service >/dev/null 2>&1 || true
+    systemctl --user start obex.service || true
+  else
+    echo "obexd (package bluez-obexd) is not installed: the car won't get contacts"
+  fi
+fi
 systemctl --user enable bluetooth-audio-mixer >/dev/null 2>&1
 systemctl --user restart bluetooth-audio-mixer
 sleep 3

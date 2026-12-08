@@ -30,7 +30,7 @@ Each section is a card you can collapse; the header of each shows a one-line sta
 | Card | What it does |
 |---|---|
 | **Output** | The current speaker or car stereo, its codec and connection state. Connect, disconnect or unset it. **Let a car find the mixer** opens a pairing window on the output adapter. Rename the output adapter (the name the speaker or car sees). |
-| **Phones** | **Pair a new phone** opens the pairing window and shows the pairing code. Set the discoverable name. Trust, disconnect or remove phones. |
+| **Phones** | **Pair a new phone** opens the pairing window and shows the pairing code. Set the discoverable name. Trust, disconnect or remove phones. **Contacts for the car** picks the phone whose contacts and recent calls the car gets. |
 | **Find a speaker** | Scans on the speaker adapter. Pair, connect, **Use as output**, or unpair. |
 | **Mixer** | Master volume, plus volume and mute for each phone stream, with the codec in use. |
 | **Advanced** | Choose which adapter faces the phones and which faces the speaker, or swap them. Saving restarts the mixer. |
@@ -177,6 +177,7 @@ These live in the state file and are reapplied when the service starts.
 | `output` | Find a speaker | MAC of the speaker to keep connected |
 | `name` | Phones | Phone adapter's discoverable name. Empty means the host's name. |
 | `output_name` | Output | Output adapter's name |
+| `contacts_phone` | Phones | MAC of the phone whose contacts the car gets |
 | `phone_adapter`, `speaker_adapter` | Advanced | Adapter choice. Overrides the env file; if a saved adapter is missing, the env file is used. |
 
 ## HTTP API
@@ -195,6 +196,8 @@ The web UI uses a small JSON API, which you can script against. Every request ne
 | `POST /api/scan`, `/api/scan/stop` | Start or stop a speaker scan. Starting one closes the car pairing window. |
 | `POST /api/speaker/{mac}/{action}` | `pair`, `connect`, `disconnect`, `output` or `remove` |
 | `POST /api/phone/{mac}/{action}` | `trust`, `disconnect` or `remove` |
+| `POST /api/contacts` | `{"phone": MAC \| null}` chooses the phone whose contacts the car gets; `null` deletes the copy |
+| `POST /api/contacts/sync` | Copy the chosen phone's contacts now |
 | `POST /api/output/clear` | Unset the output speaker |
 | `POST /api/name` | `{"name": "…", "adapter": "phone" \| "output"}`; an empty name resets to the host's name |
 | `POST /api/node/{id}/volume` | `{"volume": 0.0–1.0}` for a sink or stream |
@@ -233,11 +236,13 @@ wpctl status                                    # PipeWire graph, run as the aud
 ```
 src/main.rs          service: config, BlueZ agent, keepalive, PipeWire, HTTP API
 src/hfp.rs           experimental call relay (phone calls to the car stereo)
+src/contacts.rs      contacts and recent calls from a chosen phone, for the car
 static/index.html    the web UI, built into the binary
 deploy/              build and deploy scripts, systemd units, host setup, env example
 deploy/user-config/  PipeWire and WirePlumber drop-ins
 deploy/calls/        call relay setup and WirePlumber config
 tests/call-relay/    call relay test against mock D-Bus services
+tests/contacts/      contacts copy test against a mock obexd
 docs/calls.md        call relay: feasibility, design, how to try it
 ```
 

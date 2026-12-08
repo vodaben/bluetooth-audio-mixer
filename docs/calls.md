@@ -2,7 +2,9 @@
 
 **Status: experimental, untested on real hardware.** The relay is off unless `BAM_CALL_RELAY=1`.
 
-The goal: when a phone connected to the mixer rings, the car shows the call and rings. Answering, hanging up and dialling work from the car's buttons. The caller is heard on the car speakers and hears the car's mic. That is what happens when the phone is paired straight to the car.
+The goal: when a phone connected to the mixer rings, the car shows the call and rings. Answering, hanging up and dialling work from the car's buttons. The caller is heard on the car speakers and hears the car's mic. That is what happens when the phone is paired straight to the car. The car also shows the contacts and recent calls of a phone chosen in the web UI.
+
+The car pairs only with the mixer, and the phones pair only with the mixer. No phone is paired to the car.
 
 ## Finding
 
@@ -35,7 +37,6 @@ car  ◄──HFP── PipeWire (phone)    ◄── org.freedesktop.ModemManag
 | Dial or redial from the car | `ATD…` | `Voice.CreateCall` → `Dial` | dials |
 | Keypad tones | `AT+VTS` | `Call.SendDtmf` → `SendTones` | sends tones |
 | Call list | `AT+CLCC` | from the mirrored calls | |
-| **Mute** | none | nothing to relay: the car mutes its own mic, so the caller hears silence | the phone's screen doesn't show muted |
 
 **Audio.** While a call exists, the relay switches the car from A2DP (music) to its hands-free profile. It then makes the car's hands-free speaker and mic the default output and input, and WirePlumber links the phone's call streams to them. When the call ends, the car goes back to A2DP and the music output comes back. Music from other phones stops during a call.
 
@@ -49,17 +50,33 @@ car  ◄──HFP── PipeWire (phone)    ◄── org.freedesktop.ModemManag
 - **Extra delay.** Two voice links plus PipeWire's buffer. The estimate is a few tens of milliseconds on top of a direct pairing, which is untested.
 - **Echo.** The car cancels the echo of its own speakers in its mic, as it does with a phone. The relay adds no processing.
 
+### Contacts and recent calls
+
+The car reads contacts and call history from "the phone" over a separate profile, PBAP. It also uses the contacts to show a caller's name. In the **Phones** card, **Contacts for the car** picks the phone whose contacts the car gets, or **None**.
+
+BlueZ's OBEX service, `obexd`, does both sides (`src/contacts.rs`):
+
+- **From the phone.** `obexd` is a PBAP client. The mixer pulls the chosen phone's contacts and its incoming, outgoing, missed and combined call lists through the phone adapter.
+- **To the car.** `obexd` is also a PBAP server. Its default backend serves vCard files from `~/phonebook/telecom/…`, so the mixer writes the copy there and swaps it in whole.
+
+So the car reads a **copy**, not the phone live. The copy is refreshed when the chosen phone connects, every 30 minutes while it stays connected, and with **Copy now**. Choosing **None** or removing the phone deletes the copy.
+
+**Privacy.** The copy sits on the mixer's disk, in the service user's home. Only devices on the output adapter (the car) may read it. The pairing agent refuses contacts requests from devices on the phone adapter, so one phone can't read another phone's contacts.
+
+**On the phone.** An iPhone asks once, or needs **Sync Contacts** turned on for the mixer in its Bluetooth settings. Android asks to allow contact sharing (shown as "Contacts and call history" in the device's settings).
+
+Tested only against a mock `obexd` (`tests/contacts/run.sh`). The PBAP server layout comes from BlueZ's `obexd/plugins/phonebook-dummy.c`. Ubuntu's `obexd` is assumed to be built with that default backend, which is unconfirmed.
+
 ### Not handled (yet)
 
-- **Contacts, recent calls, messages.** The car gets these over separate profiles (PBAP and MAP) that the mixer doesn't relay, so the car shows the number, not the name. Relaying PBAP would need BlueZ's OBEX service on both sides. It is possible later, but it is a separate piece of work.
+- **Messages** (MAP).
 - **Siri or Google Assistant from the car's voice button** (`AT+BVRA`), **call waiting and hold** (`AT+CHLD`), and **real signal, battery and network name**. The car sees fixed values: full service, good signal, network "Phone".
 - **Calls with no car connected.** A phone that sees the mixer as a car kit sends call audio to it even when the car is away. The fix is to set PipeWire's `RejectSCO` on the phone's Telephony transport while no car is connected. That is still to do.
 - **Several phones in a call at once.** The car dials out on the phone that has a call, otherwise on the first one.
-- **Web UI.** The status is at `GET /api/calls`, but no card shows it yet.
+- **Web UI for calls.** The status is at `GET /api/calls`, but no card shows it yet. Contacts have their dropdown in **Phones**.
 
 ### Why not the alternatives
 
-- **Pair the phone straight to the car for calls and keep the mixer for music.** This is the simplest option when the car supports two phones connected at once. Tesla owners report that the car keeps one phone connected for calls at a time. Since the mixer already takes that slot, this option doesn't work for a Tesla.
 - **oFono** can do both roles. It would replace PipeWire's HFP handling and still need the same relay glue plus its own audio routing, so there is no gain here.
 - **hsphfpd** is unmaintained. PipeWire's newer **BlueZ Telephony1** backend is an off-by-default build option that needs a newer BlueZ.
 
@@ -75,7 +92,7 @@ echo BAM_CALL_RELAY=1 >> ~/.config/bluetooth-audio-mixer/env
 From the build machine:
 
 ```bash
-CALLS=1 ./deploy/deploy-ubuntu.sh <user>@<host>            # hands-free roles + modem config for WirePlumber
+CALLS=1 ./deploy/deploy-ubuntu.sh <user>@<host>            # hands-free roles + modem config; keeps obexd running
 ```
 
 Then **unpair and re-pair the phone and the car**, so that each one sees the new hands-free profiles. On the phone, make sure calls are allowed on the mixer ("Phone calls" on Android, or the iPhone's call audio routing).
@@ -88,6 +105,7 @@ What to check, in order:
 4. Answer on the car. The phone answers, and the log shows `car … -> profile headset-head-unit`, then `default.audio.sink -> bluez_output.…`.
 5. Talk both ways, then hang up on the car.
 6. Dial from the car's recent calls or keypad.
+7. In **Phones**, choose a phone under **Contacts for the car**, and accept the contact-sharing prompt on it. The status line shows how many contacts were copied. The car shows them, perhaps after it reconnects, and shows the caller's name on the next call.
 
 To go back to music only: `sudo bash deploy/calls/setup-calls.sh --undo`, remove `BAM_CALL_RELAY`, and deploy without `CALLS=1`.
 
