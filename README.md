@@ -28,8 +28,8 @@ Each section is a card you can collapse; the header of each shows a one-line sta
 
 | Card | What it does |
 |---|---|
-| **Output** | The current speaker or car stereo, its codec and connection state. Connect, disconnect or unset it. **Let a car find the mixer** opens a pairing window on the output adapter. Rename the output adapter (the name the speaker or car sees). |
-| **Phones** | **Pair a new phone** opens the pairing window and shows the pairing code. Set the discoverable name. Trust, disconnect or remove phones. |
+| **Output** | The current speaker or car stereo, its codec and connection state. Connect, disconnect or unset it. **Codec** picks the codec for the output link from the ones the speaker offers (SBC has the least delay, AAC usually sounds a little better), or Auto. **Let a car find the mixer** opens a pairing window on the output adapter. Rename the output adapter (the name the speaker or car sees). |
+| **Phones** | **Pair a new phone** opens the pairing window and shows the pairing code. Set the discoverable name. **Codec** offers phones AAC or SBC, or SBC only for less delay; changing it restarts WirePlumber, and SBC only applies to the output link too. Trust, disconnect or remove phones. |
 | **Find a speaker** | Scans on the speaker adapter. Pair, connect, **Use as output**, or unpair. |
 | **Mixer** | Master volume, plus volume and mute for each phone stream, with the codec in use. |
 | **Advanced** | Choose which adapter faces the phones and which faces the speaker, or swap them. Saving restarts the mixer. |

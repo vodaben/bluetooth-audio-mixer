@@ -83,6 +83,11 @@
     <div class="body">
     <div class="sub">A speaker or car stereo, connected through the output adapter. The mixer keeps trying every paired output; the first one that connects plays.</div>
     <div id="output"></div>
+    <div class="bar" style="margin-top: 10px">
+      <label class="meta" for="outcodec">Codec</label>
+      <select id="outcodec" style="flex: none; width: auto"></select>
+      <span class="meta" id="outcodec-note"></span>
+    </div>
     <div class="bar" id="carbar" style="margin-top: 10px"></div>
     <form class="bar" id="carform" style="margin-top: 10px">
       <button class="primary" type="submit">Let a car find the mixer</button>
@@ -104,6 +109,14 @@
     <div class="body">
     <div class="sub">Phones pair with the phone adapter and stream into the mixer.</div>
     <div class="bar" id="windowbar"></div>
+    <div class="bar" style="margin-top: 10px">
+      <label class="meta" for="phonecodec">Codec</label>
+      <select id="phonecodec" style="flex: none; width: auto">
+        <option value="all">AAC or SBC (phone chooses)</option>
+        <option value="sbc">SBC only (less delay)</option>
+      </select>
+      <span class="meta" id="phonecodec-note"></span>
+    </div>
     <div id="pinbox"></div>
     <form class="bar nameform" data-adapter="phone">
       <label class="meta" for="name-phone">Discoverable name</label>
@@ -213,6 +226,28 @@ function render(s) {
              ? `Not connected — ${s.reconnect_failures} failed attempt${s.reconnect_failures > 1 ? "s" : ""}, retrying in ${s.reconnect_in}s. If it's AirPods or Beats, another Apple device may be taking them back.`
              : "Not connected — reconnecting…")}</div>`
     : `<div class="empty">No output set. Scan for a speaker below and press <b>Use as output</b>, or press <b>Let a car find the mixer</b>.</div>`;
+
+  // Output codec: Auto, or one the speaker offers
+  const card = out && s.mixer.cards.find((c) => c.addr === out.addr);
+  const offered = card ? card.codecs : [];
+  const label = (c) => (offered.find((o) => o.codec === c) || {}).label || c.toUpperCase().replace("_", "-");
+  const pref = s.output_codec || "";
+  const oc = $("outcodec");
+  if (document.activeElement !== oc) {
+    const opts = [["", "Auto" + (card && card.codec && !pref ? ` (${label(card.codec)})` : "")]];
+    for (const o of offered) if (!opts.some(([v]) => v === o.codec)) opts.push([o.codec, o.label]);
+    if (pref && !offered.some((o) => o.codec === pref)) opts.push([pref, label(pref) + " (not offered)"]);
+    oc.innerHTML = opts.map(([v, t]) => `<option value="${esc(v)}"${v === pref ? " selected" : ""}>${esc(t)}</option>`).join("");
+  }
+  $("outcodec-note").textContent = !out ? "" : !card ? "Shows the codecs once the output is connected."
+    : pref && !offered.some((o) => o.codec === pref) ? `This output doesn't offer ${label(pref)} right now; using ${label(card.codec || "")}.`
+    : s.phone_codecs === "sbc" ? "Phones are set to SBC only, which turns AAC off here too."
+    : "SBC has the least delay. AAC usually sounds a little better.";
+
+  // Phone codec: which codecs phones are offered
+  const pc = $("phonecodec");
+  if (document.activeElement !== pc) pc.value = s.phone_codecs;
+  $("phonecodec-note").textContent = s.phone_codecs === "sbc" ? "Also applies to the output link." : "";
 
   // Car pairing window: the output adapter is discoverable so a car stereo can find it
   const cw = s.car_window_remaining;
@@ -350,6 +385,22 @@ $("carform").addEventListener("submit", (e) => {
   const pin = $("carpin").value.trim();
   if (pin && !/^[A-Za-z0-9]{1,16}$/.test(pin)) return toast("A PIN is 1 to 16 letters or digits");
   post("/api/car-window", { pin: pin || null }, e.submitter).catch(() => {});
+});
+
+$("outcodec").addEventListener("change", (e) => {
+  const codec = e.target.value || null;
+  e.target.blur();
+  toast("Switching the output codec… audio drops for a moment", "info");
+  post("/api/output/codec", { codec }).catch(() => {});
+});
+$("phonecodec").addEventListener("change", (e) => {
+  const mode = e.target.value;
+  if (!confirm("Changing this restarts WirePlumber: all Bluetooth audio stops for a few seconds, then phones and the output reconnect. Continue?")) {
+    e.target.value = state ? state.phone_codecs : "all"; return;
+  }
+  e.target.blur();
+  toast("Restarting Bluetooth audio…", "info");
+  post("/api/phone-codecs", { mode }).catch(() => {});
 });
 
 let volTimer = null;
