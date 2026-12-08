@@ -107,6 +107,10 @@ struct Persisted {
     phone_adapter: Option<String>,
     #[serde(default)]
     speaker_adapter: Option<String>,
+    /// Codec to use on the output link ("sbc", "aac", ...), chosen in the web UI. None lets
+    /// PipeWire pick (usually the best quality the speaker offers).
+    #[serde(default)]
+    output_codec: Option<String>,
 }
 
 #[derive(Default)]
@@ -142,6 +146,9 @@ struct Runtime {
     /// A reconnect sweep is running (BlueZ pages one device at a time per adapter).
     sweeping_outputs: bool,
     sweeping_phones: bool,
+    /// Last codec switch attempted on the output (device, codec, when), so a speaker that
+    /// refuses a codec isn't asked again every few seconds.
+    codec_tried: Option<(Address, String, Instant)>,
 }
 
 fn is_open(until: Option<Instant>) -> bool {
@@ -480,6 +487,37 @@ impl App {
         Ok(())
     }
 
+    /// Switch the output link to the codec chosen in the web UI, if the speaker offers it.
+    /// `now` skips the retry guard (used right after the choice changes).
+    async fn ensure_output_codec(&self, addr: Address, now: bool) -> Result<()> {
+        let Some(want) = self.persisted.lock().await.output_codec.clone() else { return Ok(()) };
+        let mixer = pw_mixer().await?;
+        let Some(card) = mixer.cards.iter().find(|c| c.addr.as_deref() == Some(addr.to_string().as_str())) else {
+            return Ok(());
+        };
+        if card.codec.as_deref() == Some(want.as_str()) {
+            return Ok(());
+        }
+        let Some(opt) = card.codecs.iter().find(|c| c.codec == want) else {
+            return Ok(()); // the speaker doesn't offer it; the UI says so
+        };
+        {
+            let mut rt = self.rt.lock().await;
+            if let Some((a, c, at)) = &rt.codec_tried
+                && !now
+                && *a == addr
+                && *c == want
+                && at.elapsed() < Duration::from_secs(60)
+            {
+                return Ok(());
+            }
+            rt.codec_tried = Some((addr, want.clone(), Instant::now()));
+        }
+        info!("output codec {} -> {} ({addr})", card.codec.as_deref().unwrap_or("?"), opt.label);
+        run("wpctl", &["set-profile", &card.id.to_string(), &opt.index.to_string()]).await?;
+        Ok(())
+    }
+
     async fn reset_backoff(&self) {
         let mut rt = self.rt.lock().await;
         rt.reconnect_failures = 0;
@@ -570,6 +608,9 @@ async fn background(app: Arc<App>) {
                     app.reset_backoff().await;
                     if let Err(e) = ensure_default_sink(addr).await {
                         warn!("default sink: {e:#}");
+                    }
+                    if let Err(e) = app.ensure_output_codec(addr, false).await {
+                        warn!("output codec: {e:#}");
                     }
                 }
                 None if !wait => {
@@ -736,6 +777,43 @@ struct Node {
 struct Mixer {
     sinks: Vec<Node>,
     streams: Vec<Node>,
+    /// Bluetooth devices that play our mix, with the codecs they offer.
+    cards: Vec<Card>,
+}
+
+/// A Bluetooth output as PipeWire sees it (a "card"), and the A2DP codecs it can switch between.
+#[derive(Serialize, Clone)]
+struct Card {
+    id: u64,
+    name: String,
+    addr: Option<String>,
+    /// Codec of the active profile, e.g. "sbc" or "aac".
+    codec: Option<String>,
+    codecs: Vec<CodecOpt>,
+}
+
+#[derive(Serialize, Clone)]
+struct CodecOpt {
+    /// PipeWire's codec name: "sbc", "sbc_xq", "aac", ...
+    codec: String,
+    /// As PipeWire shows it: "SBC", "SBC-XQ", "AAC", ...
+    label: String,
+    /// Profile index, for `wpctl set-profile`.
+    index: u64,
+    /// PipeWire's default pick: the profile named plain "a2dp-sink".
+    best: bool,
+}
+
+/// The codec of an A2DP profile, from its description, e.g.
+/// "High Fidelity Playback (A2DP Sink, codec AAC)" -> ("aac", "AAC").
+/// PipeWire names the best codec's profile plain "a2dp-sink", so the name alone can't tell.
+fn profile_codec(p: &Value) -> Option<(String, String)> {
+    if !p["name"].as_str()?.starts_with("a2dp-sink") {
+        return None;
+    }
+    let desc = p["description"].as_str()?;
+    let label = desc.rsplit_once("codec ")?.1.trim_end_matches(')').trim();
+    (!label.is_empty()).then(|| (label.to_lowercase().replace('-', "_"), label.to_owned()))
 }
 
 async fn run(cmd: &str, args: &[&str]) -> Result<Vec<u8>> {
@@ -772,6 +850,33 @@ async fn pw_mixer() -> Result<Mixer> {
 
     let mut mixer = Mixer::default();
     for o in &objs {
+        if o["type"] == "PipeWire:Interface:Device" {
+            let props = &o["info"]["props"];
+            if props["device.api"] != "bluez5" {
+                continue;
+            }
+            let params = &o["info"]["params"];
+            let codecs: Vec<CodecOpt> = params["EnumProfile"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| {
+                    let (codec, label) = profile_codec(p)?;
+                    Some(CodecOpt { codec, label, index: p["index"].as_u64()?, best: p["name"] == "a2dp-sink" })
+                })
+                .collect();
+            if codecs.is_empty() {
+                continue; // a phone: it picks the codec itself
+            }
+            mixer.cards.push(Card {
+                id: o["id"].as_u64().unwrap_or_default(),
+                name: props["device.name"].as_str().unwrap_or_default().to_owned(),
+                addr: props["api.bluez5.address"].as_str().map(str::to_uppercase),
+                codec: params["Profile"].get(0).and_then(profile_codec).map(|(c, _)| c),
+                codecs,
+            });
+            continue;
+        }
         if o["type"] != "PipeWire:Interface:Node" {
             continue;
         }
@@ -817,6 +922,57 @@ async fn ensure_default_sink(addr: Address) -> Result<()> {
             info!("default sink -> {} ({})", n.desc, n.id);
         }
     }
+    Ok(())
+}
+
+// ───────────────────────────── phone codecs ─────────────────────────────
+
+/// Phones choose the codec themselves, from the ones we offer, so the only lever is which codecs
+/// WirePlumber registers with BlueZ. This drop-in limits them to SBC; without it every codec is offered.
+/// It applies to the output link too: WirePlumber has one codec list for both sides.
+fn phone_codecs_file() -> Result<PathBuf> {
+    let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => PathBuf::from(std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?).join(".config"),
+    };
+    Ok(base.join("wireplumber/wireplumber.conf.d/52-bt-mixer-codecs.conf"))
+}
+
+const SBC_ONLY_CONF: &str = "\
+# Written by bluetooth-audio-mixer (Phones > Codec: SBC only). Delete it to offer every codec.
+# WirePlumber has one codec list, so this applies to the output link as well.
+monitor.bluez.properties = {
+  bluez5.codecs = [ sbc sbc_xq ]
+}
+";
+
+/// "sbc" when the SBC-only drop-in is in place, else "all".
+async fn phone_codecs() -> &'static str {
+    match phone_codecs_file() {
+        Ok(f) if tokio::fs::try_exists(&f).await.unwrap_or(false) => "sbc",
+        _ => "all",
+    }
+}
+
+async fn set_phone_codecs(mode: &str) -> Result<()> {
+    let file = phone_codecs_file()?;
+    match mode {
+        "sbc" => {
+            if let Some(dir) = file.parent() {
+                tokio::fs::create_dir_all(dir).await.with_context(|| format!("creating {dir:?}"))?;
+            }
+            tokio::fs::write(&file, SBC_ONLY_CONF).await.with_context(|| format!("writing {file:?}"))?;
+        }
+        "all" => match tokio::fs::remove_file(&file).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(anyhow!("removing {file:?}: {e}")),
+        },
+        other => return Err(anyhow!("unknown codec choice {other}")),
+    }
+    info!("phone codecs -> {mode}; restarting WirePlumber");
+    // Drops Bluetooth audio for a few seconds; phones and the output reconnect on their own.
+    run("systemctl", &["--user", "restart", "wireplumber"]).await?;
     Ok(())
 }
 
@@ -1129,6 +1285,8 @@ async fn api_state(State(app): State<Arc<App>>) -> ApiResult {
         "speakers": speakers,
         "mixer": mixer,
         "mixer_error": mixer_error,
+        "output_codec": app.persisted.lock().await.output_codec,
+        "phone_codecs": phone_codecs().await,
     })))
 }
 
@@ -1205,6 +1363,47 @@ async fn api_name(State(app): State<Arc<App>>, Json(b): Json<NameBody>) -> ApiRe
 async fn api_output_clear(State(app): State<Arc<App>>) -> ApiResult {
     app.persisted.lock().await.output = None;
     app.save().await;
+    ok()
+}
+#[derive(Deserialize)]
+struct OutputCodecBody {
+    /// "sbc", "aac", ... or null to let PipeWire pick.
+    codec: Option<String>,
+}
+async fn api_output_codec(State(app): State<Arc<App>>, Json(b): Json<OutputCodecBody>) -> ApiResult {
+    let codec = b.codec.map(|c| c.trim().to_lowercase()).filter(|c| !c.is_empty());
+    if let Some(c) = &codec
+        && (c.len() > 32 || !c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
+    {
+        return Err(anyhow!("bad codec name").into());
+    }
+    let auto = codec.is_none();
+    app.persisted.lock().await.output_codec = codec;
+    app.save().await;
+    if let Some(addr) = app.output().await {
+        if !auto {
+            app.ensure_output_codec(addr, true).await?;
+        } else {
+            // Auto: go back to PipeWire's pick now, rather than keep the last forced codec.
+            let mixer = pw_mixer().await?;
+            if let Some(card) = mixer.cards.iter().find(|c| c.addr.as_deref() == Some(addr.to_string().as_str()))
+                && let Some(best) = card.codecs.iter().find(|c| c.best)
+                && card.codec.as_deref() != Some(best.codec.as_str())
+            {
+                info!("output codec -> auto ({}) ({addr})", best.label);
+                run("wpctl", &["set-profile", &card.id.to_string(), &best.index.to_string()]).await?;
+            }
+        }
+    }
+    ok()
+}
+#[derive(Deserialize)]
+struct PhoneCodecsBody {
+    /// "all" or "sbc".
+    mode: String,
+}
+async fn api_phone_codecs(Json(b): Json<PhoneCodecsBody>) -> ApiResult {
+    set_phone_codecs(&b.mode).await?;
     ok()
 }
 async fn api_speaker(State(app): State<Arc<App>>, Path((addr, action)): Path<(String, String)>) -> ApiResult {
@@ -1335,6 +1534,8 @@ async fn main() -> Result<()> {
         .route("/api/system", get(api_system))
         .route("/api/adapters", get(api_adapters).post(api_adapters_set))
         .route("/api/output/clear", post(api_output_clear))
+        .route("/api/output/codec", post(api_output_codec))
+        .route("/api/phone-codecs", post(api_phone_codecs))
         .route("/api/speaker/{addr}/{action}", post(api_speaker))
         .route("/api/phone/{addr}/{action}", post(api_phone))
         .route("/api/node/{id}/volume", post(api_volume))
@@ -1347,4 +1548,21 @@ async fn main() -> Result<()> {
     info!("listening on http://{listen}");
     axum::serve(listener, api).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codec_from_profile() {
+        let p = json!({ "index": 1, "name": "a2dp-sink", "description": "High Fidelity Playback (A2DP Sink, codec AAC)" });
+        assert_eq!(profile_codec(&p), Some(("aac".into(), "AAC".into())));
+        let p = json!({ "index": 2, "name": "a2dp-sink-sbc_xq", "description": "High Fidelity Playback (A2DP Sink, codec SBC-XQ)" });
+        assert_eq!(profile_codec(&p), Some(("sbc_xq".into(), "SBC-XQ".into())));
+        let p = json!({ "index": 0, "name": "off", "description": "Off" });
+        assert_eq!(profile_codec(&p), None);
+        let p = json!({ "index": 3, "name": "audio-gateway", "description": "Audio Gateway (A2DP Source & HSP/HFP AG)" });
+        assert_eq!(profile_codec(&p), None);
+    }
 }
