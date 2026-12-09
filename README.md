@@ -1,6 +1,6 @@
 # Bluetooth Audio Mixer
 
-Lets several phones play into one Bluetooth speaker or car stereo at the same time. It plays music only: calls stay on the phone.
+Lets several phones play into one Bluetooth speaker or car stereo at the same time. Calls stay on the phones, unless you turn on calls through the car (experimental).
 
 Most Bluetooth speakers accept audio from only one source at a time. Bluetooth Audio Mixer runs on a small Linux machine with two Bluetooth adapters. Phones pair with the first adapter as if it were a speaker. PipeWire mixes their streams, and the second adapter sends the mix to your real speaker or car stereo. A web UI handles pairing, choosing the speaker, volume and settings.
 
@@ -15,7 +15,8 @@ It is a single Rust binary with the web page built in. It talks to BlueZ over D-
 ## Features
 
 - **Mixing.** Any number of phones stream at once. Each gets its own volume slider; the output's volume is the master.
-- **Music only.** The mixer offers only A2DP, not the hands-free profile, so phones keep calls on the handset.
+- **Music first.** PipeWire offers only A2DP, so by default phones keep calls on the handset.
+- **Calls through the car (experimental, off by default).** With `BAM_CALL_RELAY=1`, the phone you choose rings in the car, its calls use the car's speakers and mic, and the car can answer, hang up and dial. The mixer relays the hands-free profile itself and copies the call's voice unchanged (wideband when both ends allow). See [docs/calls.md](docs/calls.md).
 - **Speakers or car stereos.** The mixer connects out to a speaker. A car stereo can also find it and pair with it the way it pairs with a phone.
 - **Pairing on demand.** The phone adapter is discoverable only during a 2-minute pairing window you open from the UI, and it shows the pairing code to compare with the phone.
 - **Keeps everything connected.** It keeps trying every paired output (speaker or car stereo) until one connects; the first one that connects becomes the output and the default. It also reaches out to every paired phone that isn't connected, each with its own backoff (30 s up to 10 min) so phones out of range aren't paged constantly. A device you disconnect from the UI is left alone until it connects again, or you connect it or choose it as the output.
@@ -29,7 +30,7 @@ Each section is a card you can collapse; the header of each shows a one-line sta
 | Card | What it does |
 |---|---|
 | **Output** | The current speaker or car stereo, its codec and connection state. Connect, disconnect or unset it. **Codec** picks the codec for the output link from the ones the speaker offers (SBC has the least delay, AAC usually sounds a little better), or Auto. **Let a car find the mixer** opens a pairing window on the output adapter. Rename the output adapter (the name the speaker or car sees). |
-| **Phones** | **Pair a new phone** opens the pairing window and shows the pairing code. Set the discoverable name. **Codec** offers phones AAC or SBC, or SBC only for less delay; changing it restarts WirePlumber, and SBC only applies to the output link too. Trust, disconnect or remove phones. |
+| **Phones** | **Pair a new phone** opens the pairing window and shows the pairing code. Set the discoverable name. **Codec** offers phones AAC or SBC, or SBC only for less delay; changing it restarts WirePlumber, and SBC only applies to the output link too. Trust, disconnect or remove phones. **Contacts for the car** picks the phone whose contacts and recent calls the car gets. **Calls through the car** picks the phone whose calls go through the car, and shows the call status. |
 | **Find a speaker** | Scans on the speaker adapter. Pair, connect, **Use as output**, or unpair. |
 | **Mixer** | Master volume, plus volume and mute for each phone stream, with the codec in use. |
 | **Advanced** | Choose which adapter faces the phones and which faces the speaker, or swap them. Saving restarts the mixer. |
@@ -46,7 +47,7 @@ Each section is a card you can collapse; the header of each shows a one-line sta
 
 - BlueZ, with the `hostname` plugin disabled (`--noplugin=hostname`) so the phone adapter keeps the *Loudspeaker* device class.
 - PipeWire with WirePlumber 0.5, configured by the drop-ins in `deploy/user-config/`:
-  - Bluetooth roles `a2dp_sink a2dp_source` only (music; no hands-free profile, so no calls).
+  - Bluetooth roles `a2dp_sink a2dp_source` only. PipeWire handles music; the mixer handles calls itself when they are on.
   - `seat-monitoring` off, so Bluetooth audio keeps working with nobody logged in.
 - `wpctl` and `pw-dump`, which ship with PipeWire and WirePlumber.
 
@@ -170,6 +171,9 @@ Read from the env file.
 | `BAM_PAIR_WINDOW_SECS` | `120` | Length of the phone pairing window, in seconds |
 | `BAM_SCAN_SECS` | `30` | Length of a speaker scan, in seconds |
 | `BAM_CAR_PIN` | `0000` | PIN offered to car stereos that use legacy PIN pairing, 1 to 16 letters or digits. The UI can override it for one pairing window. |
+| `BAM_CALL_RELAY` | off | `1` turns on calls through the car (experimental). See [docs/calls.md](docs/calls.md). |
+| `BAM_CALL_NARROWBAND` | off | `1` keeps calls to narrowband CVSD, even when the phone and the car both offer wideband (mSBC). For troubleshooting. |
+| `BAM_DEBUG` | off | `1` logs more, including every AT command of the call relay (with phone numbers). |
 | `BAM_STATE_FILE` | `/var/lib/bluetooth-audio-mixer/state.json` | Where settings from the web UI are saved. The user unit sets it to `~/.config/bluetooth-audio-mixer/state.json`. |
 
 ### Settings saved from the web UI
@@ -181,6 +185,8 @@ These live in the state file and are reapplied when the service starts.
 | `output` | Find a speaker | MAC of the speaker to keep connected |
 | `name` | Phones | Phone adapter's discoverable name. Empty means the host's name. |
 | `output_name` | Output | Output adapter's name |
+| `contacts_phone` | Phones | MAC of the phone whose contacts the car gets |
+| `calls_phone` | Phones | MAC of the phone whose calls go through the car |
 | `phone_adapter`, `speaker_adapter` | Advanced | Adapter choice. Overrides the env file; if a saved adapter is missing, the env file is used. |
 
 ## HTTP API
@@ -191,6 +197,8 @@ The web UI uses a small JSON API, which you can script against. Every request ne
 |---|---|
 | `GET /api/state` | Everything the UI shows: adapters, phones, speakers, mixer, pairing code |
 | `GET /api/system` | Adapter hardware and profiles, software versions, host details |
+| `GET /api/calls` | The phone chosen for calls, and the relay's status: car and phone links, call state, voice, recent events |
+| `POST /api/calls` | `{"phone": MAC \| null}` chooses the phone whose calls go through the car |
 | `GET /api/adapters` | All adapters and which ones are in use |
 | `POST /api/adapters` | `{"phone": MAC, "speaker": MAC}` saves the choice and restarts; both `null` goes back to the env file |
 | `POST /api/pair-window`, `/api/pair-window/close` | Open or close the pairing window |
@@ -198,6 +206,8 @@ The web UI uses a small JSON API, which you can script against. Every request ne
 | `POST /api/scan`, `/api/scan/stop` | Start or stop a speaker scan. Starting one closes the car pairing window. |
 | `POST /api/speaker/{mac}/{action}` | `pair`, `connect`, `disconnect`, `output` or `remove` |
 | `POST /api/phone/{mac}/{action}` | `trust`, `disconnect` or `remove` |
+| `POST /api/contacts` | `{"phone": MAC \| null}` chooses the phone whose contacts the car gets; `null` deletes the copy |
+| `POST /api/contacts/sync` | Copy the chosen phone's contacts now |
 | `POST /api/output/clear` | Unset the output speaker |
 | `POST /api/name` | `{"name": "…", "adapter": "phone" \| "output"}`; an empty name resets to the host's name |
 | `POST /api/node/{id}/volume` | `{"volume": 0.0–1.0}` for a sink or stream |
@@ -235,9 +245,14 @@ wpctl status                                    # PipeWire graph, run as the aud
 
 ```
 src/main.rs          service: config, BlueZ agent, keepalive, PipeWire, HTTP API
+src/calls/           calls through the car: hands-free relay, voice links (SCO)
+src/contacts.rs      contacts and recent calls from a chosen phone, for the car
+src/pbap.rs          serves the car that copy (phonebook server)
 static/index.html    the web UI, built into the binary
 deploy/              build and deploy scripts, systemd units, host setup, env example
 deploy/user-config/  PipeWire and WirePlumber drop-ins
+tests/contacts/      contacts copy test against a mock obexd
+docs/calls.md        calls through the car: design, setup, testing
 ```
 
 ## License

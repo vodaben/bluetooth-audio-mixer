@@ -125,6 +125,18 @@
       <button type="button" class="namereset" title="Use the host's name">Reset</button>
     </form>
     <div id="phones"></div>
+    <div class="bar">
+      <label class="meta" for="contacts-phone">Contacts for the car</label>
+      <select id="contacts-phone"></select>
+      <button type="button" id="contacts-sync">Copy now</button>
+    </div>
+    <div class="meta" id="contacts-status"></div>
+    <div class="bar" style="margin-top: 10px">
+      <label class="meta" for="calls-phone">Calls through the car</label>
+      <select id="calls-phone"></select>
+    </div>
+    <div class="meta" id="calls-status"></div>
+    <details id="calls-log" hidden><summary class="meta">Recent call events</summary><div class="meta" id="calls-events"></div></details>
   </div>
   </details>
 
@@ -297,6 +309,49 @@ function render(s) {
       }).join("")
     : `<div class="empty">No phones paired yet.</div>`;
 
+  // Contacts for the car
+  const cs = $("contacts-phone"), c = s.contacts || {}, st = c.status || {};
+  if (document.activeElement !== cs) {
+    cs.innerHTML = `<option value="">None</option>` + s.phones
+      .map((d) => `<option value="${esc(d.addr)}">${esc(d.alias || d.name || d.addr)}</option>`).join("");
+    cs.value = c.phone || "";
+  }
+  $("contacts-sync").hidden = !c.phone;
+  $("contacts-status").textContent = !c.phone
+    ? "The car gets no contacts or recent calls."
+    : st.syncing ? "Copying contacts from the phone…"
+    : st.error ? `Couldn't copy: ${st.error}`
+    : st.synced_at ? `The car gets ${st.contacts} contacts and ${st.calls} recent calls, copied ${new Date(st.synced_at * 1000).toLocaleString()}.`
+    : "Copies when the phone connects.";
+
+  // Calls through the car
+  const ks = $("calls-phone"), k = s.calls || {}, r = k.relay || {};
+  if (document.activeElement !== ks) {
+    ks.innerHTML = `<option value="">None (calls stay on the phones)</option>` + s.phones
+      .map((d) => `<option value="${esc(d.addr)}">${esc(d.alias || d.name || d.addr)}</option>`).join("");
+    ks.value = k.phone || "";
+  }
+  ks.disabled = !r.enabled;
+  const phoneName = (a) => { const d = s.phones.find((p) => p.addr === a); return d ? (d.alias || d.name || a) : a; };
+  const mmss = (t) => `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
+  const ph = r.phone, car = r.car, au = r.audio;
+  $("calls-status").textContent = !r.enabled ? "Off. Set BAM_CALL_RELAY=1 in the env file and restart the mixer."
+    : r.error && !car ? `Not working: ${r.error}`
+    : !k.phone ? "No phone chosen: calls stay on the phones."
+    : !car ? "Waiting for the car's hands-free link. It connects when the car connects to the mixer."
+    : !car.ready ? "The car is connecting its hands-free link…"
+    : !ph ? `Car ready${car.wideband ? " (wideband)" : ""}. Waiting for ${phoneName(k.phone)}: it connects when the phone is connected to the mixer.`
+    : !ph.ready ? `Setting up the hands-free link with ${phoneName(k.phone)}…`
+    : au && au.flowing ? `📞 In a call, voice ${au.codec}, ${mmss(au.seconds)}.`
+    : ph.call ? "📞 In a call, connecting the voice to the car…"
+    : ph.callsetup === 1 ? `📞 Incoming call${ph.caller ? " from " + ph.caller : ""}: ringing in the car.`
+    : ph.callsetup >= 2 ? "📞 Calling…"
+    : `Ready: calls on ${phoneName(ph.address)} go through the car (${ph.wideband ? "wideband" : "narrowband"}). Signal ${ph.signal}/5, battery ${ph.battery}/5.`;
+  const ev = r.events || [];
+  $("calls-log").hidden = !ev.length;
+  $("calls-events").innerHTML = ev.slice().reverse()
+    .map((e) => `<div>${esc(new Date(e.at * 1000).toLocaleTimeString())} · ${esc(e.text)}</div>`).join("");
+
   // Scan
   const sc = s.scan_remaining;
   $("scanbar").innerHTML = sc > 0
@@ -387,6 +442,13 @@ $("carform").addEventListener("submit", (e) => {
   post("/api/car-window", { pin: pin || null }, e.submitter).catch(() => {});
 });
 
+$("contacts-phone").addEventListener("change", (e) => {
+  post("/api/contacts", { phone: e.target.value || null }, e.target).then(() => e.target.blur()).catch(() => {});
+});
+$("calls-phone").addEventListener("change", (e) => {
+  post("/api/calls", { phone: e.target.value || null }, e.target).then(() => e.target.blur()).catch(() => {});
+});
+$("contacts-sync").addEventListener("click", (e) => post("/api/contacts/sync", null, e.target).catch(() => {}));
 $("outcodec").addEventListener("change", (e) => {
   const codec = e.target.value || null;
   e.target.blur();
