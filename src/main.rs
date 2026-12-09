@@ -37,8 +37,8 @@ use serde_json::{json, Value};
 use tokio::{process::Command, sync::Mutex, task::JoinHandle};
 use tracing::{error, info, warn};
 
+mod calls;
 mod contacts;
-mod hfp;
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const A2DP_SINK: Uuid = Uuid::from_u128(0x0000110b_0000_1000_8000_00805f9b34fb);
@@ -113,6 +113,9 @@ struct Persisted {
     /// MAC of the phone whose contacts and call history the car gets. None: the car gets none.
     #[serde(default)]
     contacts_phone: Option<String>,
+    /// MAC of the phone whose calls go through the car. None: calls stay on the phones.
+    #[serde(default)]
+    calls_phone: Option<String>,
     /// Codec to use on the output link ("sbc", "aac", ...), chosen in the web UI. None lets
     /// PipeWire pick (usually the best quality the speaker offers).
     #[serde(default)]
@@ -502,8 +505,8 @@ impl App {
     /// `now` skips the retry guard (used right after the choice changes).
     async fn ensure_output_codec(&self, addr: Address, now: bool) -> Result<()> {
         let Some(want) = self.persisted.lock().await.output_codec.clone() else { return Ok(()) };
-        if car_in_call() {
-            return Ok(()); // the call relay has the car on hands-free; it goes back to A2DP after the call
+        if calls::audio_active() {
+            return Ok(()); // don't disturb the car's link during a call; applied afterwards
         }
         let mixer = pw_mixer().await?;
         let Some(card) = mixer.cards.iter().find(|c| c.addr.as_deref() == Some(addr.to_string().as_str())) else {
@@ -549,11 +552,23 @@ impl App {
             "remove" => {
                 self.phone.remove_device(addr).await?;
                 let mut p = self.persisted.lock().await;
-                if p.contacts_phone.as_deref() == Some(&addr.to_string()) {
+                let me = Some(addr.to_string());
+                let (contacts, calls) = (p.contacts_phone == me, p.calls_phone == me);
+                if contacts {
                     p.contacts_phone = None;
-                    drop(p);
+                }
+                if calls {
+                    p.calls_phone = None;
+                }
+                drop(p);
+                if contacts || calls {
                     self.save().await;
+                }
+                if contacts {
                     contacts::clear().await;
+                }
+                if calls {
+                    calls::phone_changed(None);
                 }
             }
             other => return Err(anyhow!("unknown action {other}")),
@@ -592,6 +607,7 @@ async fn background(app: Arc<App>) {
         }
 
         contacts::tick(&app, false).await;
+        calls::tick();
 
         // A car stereo that paired during the car window becomes the output.
         if app.car_window_open().await {
@@ -936,11 +952,6 @@ async fn pw_mixer() -> Result<Mixer> {
         if is_sink { mixer.sinks.push(node) } else { mixer.streams.push(node) }
     }
     Ok(mixer)
-}
-
-/// The call relay has switched the car to its hands-free profile, so the A2DP codec can't be changed now.
-fn car_in_call() -> bool {
-    hfp::status().is_some_and(|s| s.car_on_hfp)
 }
 
 async fn ensure_default_sink(addr: Address) -> Result<()> {
@@ -1313,6 +1324,7 @@ async fn api_state(State(app): State<Arc<App>>) -> ApiResult {
         "pairing": pairing,
         "phones": phones,
         "contacts": json!({ "phone": app.persisted.lock().await.contacts_phone, "status": contacts::status() }),
+        "calls": json!({ "phone": app.persisted.lock().await.calls_phone, "relay": calls::status() }),
         "speakers": speakers,
         "mixer": mixer,
         "mixer_error": mixer_error,
@@ -1412,8 +1424,8 @@ async fn api_output_codec(State(app): State<Arc<App>>, Json(b): Json<OutputCodec
     app.persisted.lock().await.output_codec = codec;
     app.save().await;
     if let Some(addr) = app.output().await {
-        if car_in_call() {
-            // Applied when the call ends and the car is back on A2DP.
+        if calls::audio_active() {
+            // Applied by the keepalive once the call ends.
         } else if !auto {
             app.ensure_output_codec(addr, true).await?;
         } else {
@@ -1471,6 +1483,38 @@ async fn api_contacts(State(app): State<Arc<App>>, Json(b): Json<ContactsBody>) 
         Some(_) => contacts::tick(&app, true).await,
         None => contacts::clear().await,
     }
+    ok()
+}
+
+async fn api_calls(State(app): State<Arc<App>>) -> ApiResult {
+    Ok(Json(json!({ "phone": app.persisted.lock().await.calls_phone, "relay": calls::status() })))
+}
+
+#[derive(Deserialize)]
+struct CallsBody {
+    /// A paired phone's MAC, or null for none.
+    phone: Option<String>,
+}
+
+/// Choose the phone whose calls go through the car.
+async fn api_calls_set(State(app): State<Arc<App>>, Json(b): Json<CallsBody>) -> ApiResult {
+    let phone = match b.phone.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => {
+            let a = parse_addr(s)?;
+            let paired = match app.phone.device(a) {
+                Ok(d) => d.is_paired().await.unwrap_or(false),
+                Err(_) => false,
+            };
+            if !paired {
+                return Err(anyhow!("{a} is not a paired phone").into());
+            }
+            Some(a)
+        }
+        None => None,
+    };
+    app.persisted.lock().await.calls_phone = phone.map(|a| a.to_string());
+    app.save().await;
+    calls::phone_changed(phone);
     ok()
 }
 
@@ -1555,19 +1599,17 @@ async fn pick_adapter(session: &Session, role: &str, saved: Option<&str>, env: O
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt().with_target(false).with_ansi(false).without_time().init(); // journald adds timestamps
-    // obexd (contacts) and PipeWire's Telephony service (calls) are on the session bus. A user
-    // service has its address; a system unit running as the audio user may not.
+    // journald adds timestamps. BAM_DEBUG=1 also logs every AT command of the call relay.
+    let debug = std::env::var("BAM_DEBUG").is_ok_and(|v| v == "1");
+    let level = if debug { tracing::Level::DEBUG } else { tracing::Level::INFO };
+    tracing_subscriber::fmt().with_target(false).with_ansi(false).without_time().with_max_level(level).init();
+    // obexd (contacts) is on the session bus. A user service has its address; a system unit
+    // running as the audio user may not.
     if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
         let uid = std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap_or(1000);
         let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{uid}"));
         // SAFETY: at startup; nothing else reads the environment concurrently.
         unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={dir}/bus")) };
-    }
-    if std::env::args().nth(1).as_deref() == Some("--call-relay-only") {
-        // Diagnostics: only the D-Bus side of the call relay, without Bluetooth or the web UI.
-        hfp::start(None).await?;
-        return std::future::pending().await;
     }
     let cfg = Config::from_env()?;
 
@@ -1603,8 +1645,8 @@ async fn main() -> Result<()> {
     let _agent = register_agent(&session, &app).await.context("registering pairing agent")?;
     tokio::spawn(background(app.clone()));
     if std::env::var("BAM_CALL_RELAY").is_ok_and(|v| v == "1" || v == "true") {
-        // Prototype: a failure here leaves music working and shows in GET /api/calls.
-        if let Err(e) = hfp::start(Some(app.clone())).await {
+        // A failure here leaves music working and shows in the web UI.
+        if let Err(e) = calls::start(app.clone()).await {
             error!("call relay not started: {e:#}");
         }
     }
@@ -1620,7 +1662,7 @@ async fn main() -> Result<()> {
         .route("/api/scan/stop", post(api_scan_stop))
         .route("/api/name", post(api_name))
         .route("/api/system", get(api_system))
-        .route("/api/calls", get(|| async { Json(json!({ "enabled": hfp::status().is_some(), "relay": hfp::status() })) }))
+        .route("/api/calls", get(api_calls).post(api_calls_set))
         .route("/api/adapters", get(api_adapters).post(api_adapters_set))
         .route("/api/output/clear", post(api_output_clear))
         .route("/api/output/codec", post(api_output_codec))

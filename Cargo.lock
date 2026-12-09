@@ -125,6 +125,7 @@ dependencies = [
  "dbus-crossroads",
  "dbus-tokio",
  "futures",
+ "libc",
  "serde",
  "serde_json",
  "tokio",
