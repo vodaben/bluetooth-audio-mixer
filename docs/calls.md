@@ -2,7 +2,7 @@
 
 **Status: experimental.** Off unless `BAM_CALL_RELAY=1`.
 
-Tested with an iPhone and a Tesla Model S, through two TP-Link TX10UB adapters (Realtek RTL8851BU): calls work both ways in wideband (mSBC, 60-byte packets) and narrowband (CVSD), as do dialling, ringing, answering and hanging up from the car. `BAM_CALL_NARROWBAND=1` forces narrowband, should wideband give trouble on other hardware.
+Tested with an iPhone and a Tesla Model S, on the hardware in the README's [Tested devices and platform](../README.md#tested-devices-and-platform): calls work both ways in wideband (mSBC, 60-byte packets) and narrowband (CVSD), as do dialling, ringing, answering and hanging up from the car. `BAM_CALL_NARROWBAND=1` forces narrowband, should wideband give trouble on other hardware.
 
 The goal: when the phone chosen for calls rings, the car shows the call, with the caller's number, and rings. Answering, hanging up and dialling work from the car's buttons. The caller is heard on the car's speakers and hears the car's mic. That is what happens when the phone is paired straight to the car. The car pairs only with the mixer, and the phones pair only with the mixer.
 
@@ -31,7 +31,7 @@ phone ──HFP──► phone adapter          car adapter ──HFP──► c
 
 ### What it depends on
 
-- **Two adapters.** One holds the phone's links, the other the car's. Both TX10UBs (Realtek RTL8851BU) support wideband speech, and so does the Intel AX210.
+- **Two adapters.** One holds the phone's links, the other the car's. For wideband calls both must carry wideband speech (mSBC), as the tested adapters do; otherwise set `BAM_CALL_NARROWBAND=1`.
 - **PipeWire without hands-free roles.** `deploy/user-config/51-bt-mixer.conf` sets `bluez5.roles = [ a2dp_sink a2dp_source ]`. If PipeWire still offers hands-free, BlueZ refuses the mixer's profiles. The web UI then shows the error, and music keeps working.
 - **No root setup.** The relay needs only what the mixer already has: BlueZ over D-Bus, and Bluetooth sockets.
 

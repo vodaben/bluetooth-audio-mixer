@@ -41,7 +41,7 @@ Each section is a card you can collapse; the header of each shows a one-line sta
 **Hardware**
 
 - A Linux machine that stays on: a mini PC, an old laptop or a home server.
-- Two Bluetooth adapters, one for phones and one for the speaker. A built-in Intel card plus a USB dongle works well.
+- Two Bluetooth adapters, one for phones and one for the speaker. See [Tested devices and platform](#tested-devices-and-platform).
 
 **Software on that machine**
 
@@ -51,7 +51,15 @@ Each section is a card you can collapse; the header of each shows a one-line sta
   - `seat-monitoring` off, so Bluetooth audio keeps working with nobody logged in.
 - `wpctl` and `pw-dump`, which ship with PipeWire and WirePlumber.
 
-Tested on Ubuntu 26.04 Desktop (PipeWire 1.6, WirePlumber 0.5.13, BlueZ 5.85) and Proxmox VE 9 (Debian 13).
+## Tested devices and platform
+
+| | Tested with | Why |
+|---|---|---|
+| **Computer** | An x86 PC (64-bit) | The prebuilt `linux-amd64` release and the build container target it. Any desktop or mini PC has the USB ports for two adapters and runs Ubuntu Desktop as is, and mixing phones or relaying a call is light work for it. |
+| **Operating system** | Ubuntu 26.04 | It ships the versions the mixer is built against: PipeWire 1.6, WirePlumber 0.5.13 and BlueZ 5.85, with the drivers and firmware for the adapters below. As an LTS release it stays supported for years, which suits a machine that is set up once and left running. |
+| **Bluetooth** | 2× TP-Link TX10UB (USB) | Two identical adapters, so either one can face the phones or the speaker, and swapping them in **Advanced** changes nothing else. They carry call voice both ways in wideband (mSBC) as well as narrowband (CVSD), which calls through the car need. Being USB, they fit any PC and can sit where reception is best. |
+
+Other hardware may work, but hasn't been tested. Call voice depends most on the adapters: if wideband calls give trouble, `BAM_CALL_NARROWBAND=1` forces narrowband.
 
 ## Download
 

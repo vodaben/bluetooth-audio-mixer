@@ -1,7 +1,7 @@
 //! Bluetooth Audio Mixer — web control for a two-adapter Bluetooth mixer.
 //!
-//! * Phone adapter  (e.g. AX210): phones pair here and stream A2DP in.
-//! * Speaker adapter (e.g. UB500): connects out to one Bluetooth speaker, or is found by a
+//! * Phone adapter: phones pair here and stream A2DP in.
+//! * Speaker adapter: connects out to one Bluetooth speaker, or is found by a
 //!   car stereo, which pairs with it the way it would with a phone.
 //! * PipeWire mixes every phone stream into the speaker.
 //!
