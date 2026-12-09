@@ -12,7 +12,8 @@
 //! (wideband) when the phone and the car both offer it, else CVSD.
 //!
 //! The phone gets the hands-free link only while the car is connected, so with no car its
-//! calls stay on the handset as usual.
+//! calls stay on the handset as usual. Other phones' links are held without relaying, so
+//! Android doesn't report a connection problem (`held.rs`).
 
 use std::{
     collections::VecDeque,
@@ -34,6 +35,7 @@ use super::*;
 
 mod at;
 mod audio;
+mod held;
 mod sco;
 
 use at::{CVSD, MSBC};
@@ -66,6 +68,10 @@ struct State {
     error: Option<String>,
     car_try: Option<Instant>,
     phone_try: Option<Instant>,
+    /// Links from other phones, held without relaying (`held.rs`).
+    held: HashMap<Address, (u64, AbortHandle)>,
+    /// Phones let go of for a call, turned away until then.
+    held_away: HashMap<Address, Instant>,
 }
 
 /// Our audio-gateway link to the car.
@@ -244,6 +250,9 @@ pub fn phone_changed(phone: Option<Address>) {
         }
     }
     drop(st);
+    if let Some(p) = phone {
+        r.release_held(p, "now the phone for calls");
+    }
     r.clone().ensure_links();
 }
 
@@ -284,6 +293,7 @@ pub fn status() -> Value {
             "underruns": a.stats.underruns.load(Relaxed),
             "dropped": a.stats.dropped.load(Relaxed),
         })),
+        "held": st.held.keys().map(|a| a.to_string()).collect::<Vec<_>>(),
         "events": st.events.iter().map(|(t, text)| json!({ "at": t, "text": text })).collect::<Vec<_>>(),
     })
 }
@@ -385,11 +395,23 @@ impl Relay {
     /// a car is connected.
     async fn incoming(self: Arc<Self>, req: ConnectRequest, phone_side: bool) {
         let dev = req.device();
+        // Another phone's link is held, not refused: Android reports a refusal as a fault.
+        let mut hold = None;
         let why_not = if phone_side {
             let chosen = self.app.persisted.lock().await.calls_phone.as_deref().and_then(|s| s.parse::<Address>().ok());
             let car_ready = self.st.lock().unwrap().car.as_ref().is_some_and(|c| c.slc);
             if chosen != Some(dev) {
-                Some("it isn't the phone chosen for calls")
+                match self.may_hold(dev) {
+                    Ok(()) => {
+                        hold = Some("it isn't the phone chosen for calls");
+                        None
+                    }
+                    Err(why) => {
+                        info!("calls: refusing a hands-free link from {dev}: {why}");
+                        req.reject(LinkRefused::Rejected);
+                        return;
+                    }
+                }
             } else if !car_ready {
                 Some("no car is connected, so calls stay on the phone")
             } else {
@@ -419,7 +441,11 @@ impl Relay {
             info!("calls: dropping a hands-free link from {dev}: it came in on the wrong adapter");
             return;
         }
-        if phone_side { self.run_phone(stream, dev) } else { self.run_car(stream, dev) }
+        match (phone_side, hold) {
+            (true, Some(why)) => self.hold(stream, dev, why),
+            (true, None) => self.run_phone(stream, dev),
+            (false, _) => self.run_car(stream, dev),
+        }
     }
 
     fn link_closed(&self, car: bool, id: u64) {
@@ -977,6 +1003,9 @@ impl Relay {
             Ok(c) => c,
             Err(why) => {
                 info!("calls: refusing a voice link from {peer}: {why}");
+                if phone_side && self.release_held(peer, "it opened a voice link; the voice stays on the handset") {
+                    self.st.lock().unwrap().held_away.insert(peer, Instant::now() + Duration::from_secs(90));
+                }
                 return; // dropping the socket refuses it
             }
         };

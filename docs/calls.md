@@ -23,7 +23,7 @@ phone ──HFP──► phone adapter          car adapter ──HFP──► c
 
 **Voice.** Both voice links use the same codec, so the voice is copied packet for packet, with no decoding, resampling or PipeWire in the path: wideband **mSBC** when the phone and the car both offer it, otherwise **CVSD** (narrowband). The relay offers the phone only the codecs the car takes. The queue between the links holds at most 30 ms and is trimmed when it grows, so the two links' clocks can't build up delay.
 
-**Only one phone, and only with the car.** In **Phones**, **Calls through the car** chooses one phone. That phone gets the hands-free link only while the car's hands-free link is up. With the car away, the phone sees no hands-free unit, and its calls stay on the handset. Other phones never get the hands-free link: their calls stay on the handset, and they keep playing music.
+**Only one phone, and only with the car.** In **Phones**, **Calls through the car** chooses one phone. That phone gets the hands-free link only while the car's hands-free link is up. With the car away, the phone sees no hands-free unit, and its calls stay on the handset. Other phones' calls stay on the handset, and they keep playing music. Their hands-free link is accepted but held, not relayed, because Android reports a refused link as "problem connecting". The mixer never takes a held phone's call voice: when a call starts, or the phone opens a voice link, the mixer lets go of the link, and turns the phone away for 90 seconds so it doesn't reconnect mid-call (`src/calls/held.rs`).
 
 **Ringing.** The car plays its own ring tone. If the phone sends its ring tone over the voice link (in-band ringing, as iPhones do), the relay holds that link open but doesn't pass it on. The voice reaches the car once the call is answered, or while an outgoing call is ringing.
 
@@ -110,6 +110,7 @@ So the car reads a **copy**, not the phone live. The copy is refreshed when the 
 | `src/calls/mod.rs` | The relay: profiles, both service-level connections, call state, codec agreement, voice setup |
 | `src/calls/at.rs` | AT line framing, feature bits, parsers |
 | `src/calls/audio.rs` | Copies voice between the links: mSBC frame alignment, queue limits |
+| `src/calls/held.rs` | Holds other phones' hands-free links without relaying their calls |
 | `src/calls/sco.rs` | Bluetooth SCO sockets (voice links) over libc |
 | `src/contacts.rs` | Copies the chosen phone's contacts and recent calls |
 | `src/pbap.rs` | Serves the car that copy (PBAP server, OBEX) |
