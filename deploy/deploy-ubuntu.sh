@@ -18,6 +18,7 @@ cd "$(dirname "$0")/.."
 "${SCP[@]}" "$BIN" "$HOST:.local/bin/bluetooth-audio-mixer.new"
 "${SCP[@]}" deploy/bluetooth-audio-mixer.user.service "$HOST:.config/systemd/user/bluetooth-audio-mixer.service"
 "${SCP[@]}" deploy/env.example "$HOST:.config/bluetooth-audio-mixer/env.example"
+[ "${CALLS:-}" = 1 ] && "${SCP[@]}" deploy/user-config/obex-bluetooth-audio-mixer.conf "$HOST:.config/systemd/user/obex-bluetooth-audio-mixer.conf"
 "${SSH[@]}" "$HOST" "bash -s -- '${CALLS:-}'" <<'REMOTE'
 set -euo pipefail
 CALLS="${1:-}"
@@ -41,10 +42,14 @@ if [ -n "$AUDIO_CHANGED" ]; then
 fi
 systemctl --user daemon-reload
 if [ "$CALLS" = 1 ]; then
-  # Contacts for the car: obexd must run all the time so the car finds its contacts service.
+  # Contacts for the car: obexd pulls them from the phone and must run all the time. The mixer
+  # serves the car itself, so obexd runs without its own phonebook server.
   if systemctl --user cat obex.service >/dev/null 2>&1; then
+    mkdir -p ~/.config/systemd/user/obex.service.d
+    mv -f ~/.config/systemd/user/obex-bluetooth-audio-mixer.conf ~/.config/systemd/user/obex.service.d/bluetooth-audio-mixer.conf
+    systemctl --user daemon-reload
     systemctl --user add-wants default.target obex.service >/dev/null 2>&1 || true
-    systemctl --user start obex.service || true
+    systemctl --user restart obex.service || true
   else
     echo "obexd (package bluez-obexd) is not installed: the car won't get contacts"
   fi

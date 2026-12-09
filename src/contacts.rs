@@ -56,7 +56,7 @@ fn with_status<T>(f: impl FnOnce(&mut Status) -> T) -> T {
     f(STATUS.lock().unwrap().get_or_insert_with(Status::default))
 }
 
-fn root() -> PathBuf {
+pub fn root() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join("phonebook")
 }
 

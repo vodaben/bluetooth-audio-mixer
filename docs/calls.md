@@ -94,10 +94,10 @@ The **Recent call events** list under **Phones** shows the same events. If one s
 
 The car reads contacts and call history from "the phone" over a separate profile, PBAP. It also uses the contacts to show a caller's name. In **Phones**, **Contacts for the car** picks the phone whose contacts the car gets, or **None**.
 
-BlueZ's OBEX service, `obexd`, does both sides (`src/contacts.rs`):
+Two parts do this:
 
-- **From the phone.** `obexd` is a PBAP client. The mixer pulls the chosen phone's contacts and its incoming, outgoing, missed and combined call lists through the phone adapter.
-- **To the car.** `obexd` is also a PBAP server. Its default backend serves vCard files from `~/phonebook/telecom/…`, so the mixer writes the copy there and swaps it in whole.
+- **From the phone** (`src/contacts.rs`). BlueZ's OBEX service, `obexd`, is a PBAP client: the mixer has it pull the chosen phone's contacts and its incoming, outgoing, missed and combined call lists through the phone adapter, and keeps them as vCard files in `~/phonebook/telecom/{pb,ich,och,mch,cch}/`.
+- **To the car** (`src/pbap.rs`). The mixer is the car's PBAP server and serves that copy, both ways cars read it: whole lists (`telecom/pb.vcf`, `telecom/ich.vcf`, …) and browsing with search. `obexd` has a PBAP server too, but which address book it serves is fixed when it is built, and Ubuntu's serves the Evolution desktop address book, with no recent calls. So `obexd` runs with `-P mas,pbap`: no phonebook server, no messages. `CALLS=1 ./deploy/deploy-ubuntu.sh` installs that as `~/.config/systemd/user/obex.service.d/bluetooth-audio-mixer.conf`.
 
 So the car reads a **copy**, not the phone live. The copy is refreshed when the chosen phone connects, every 30 minutes while it stays connected, and with **Copy now**. Choosing **None** or removing the phone deletes the copy.
 
@@ -111,5 +111,7 @@ So the car reads a **copy**, not the phone live. The copy is refreshed when the 
 | `src/calls/at.rs` | AT line framing, feature bits, parsers |
 | `src/calls/audio.rs` | Copies voice between the links: mSBC frame alignment, queue limits |
 | `src/calls/sco.rs` | Bluetooth SCO sockets (voice links) over libc |
+| `src/contacts.rs` | Copies the chosen phone's contacts and recent calls |
+| `src/pbap.rs` | Serves the car that copy (PBAP server, OBEX) |
 
-`cargo test` covers the AT parsers and the voice queue. The links themselves need the real phone and car.
+`cargo test` covers the AT parsers, the voice queue and the phonebook server. The links themselves need the real phone and car.

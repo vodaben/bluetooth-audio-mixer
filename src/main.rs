@@ -39,6 +39,7 @@ use tracing::{error, info, warn};
 
 mod calls;
 mod contacts;
+mod pbap;
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const A2DP_SINK: Uuid = Uuid::from_u128(0x0000110b_0000_1000_8000_00805f9b34fb);
@@ -1644,6 +1645,10 @@ async fn main() -> Result<()> {
     let app = Arc::new(App { cfg, session: session.clone(), phone, speaker, persisted: Mutex::new(persisted), rt: Mutex::new(Runtime::default()), started: Instant::now() });
     let _agent = register_agent(&session, &app).await.context("registering pairing agent")?;
     tokio::spawn(background(app.clone()));
+    // The car reads the contacts copy from us. A failure leaves everything else working.
+    if let Err(e) = pbap::start(app.clone()).await {
+        error!("contacts for the car not served: {e:#}");
+    }
     if std::env::var("BAM_CALL_RELAY").is_ok_and(|v| v == "1" || v == "true") {
         // A failure here leaves music working and shows in the web UI.
         if let Err(e) = calls::start(app.clone()).await {

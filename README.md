@@ -247,6 +247,7 @@ wpctl status                                    # PipeWire graph, run as the aud
 src/main.rs          service: config, BlueZ agent, keepalive, PipeWire, HTTP API
 src/calls/           calls through the car: hands-free relay, voice links (SCO)
 src/contacts.rs      contacts and recent calls from a chosen phone, for the car
+src/pbap.rs          serves the car that copy (phonebook server)
 static/index.html    the web UI, built into the binary
 deploy/              build and deploy scripts, systemd units, host setup, env example
 deploy/user-config/  PipeWire and WirePlumber drop-ins
