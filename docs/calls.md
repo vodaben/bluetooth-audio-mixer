@@ -2,7 +2,7 @@
 
 **Status: experimental.** Off unless `BAM_CALL_RELAY=1`.
 
-Tested with an iPhone and a Tesla Model S, through two TP-Link TX10UB adapters: narrowband calls work both ways, as do dialling, ringing, answering and hanging up from the car. **Wideband (mSBC) on these Realtek adapters is not working yet**, so set `BAM_CALL_NARROWBAND=1` for now.
+Tested with an iPhone and a Tesla Model S, through two TP-Link TX10UB adapters (Realtek RTL8851BU): calls work both ways in wideband (mSBC, 60-byte packets) and narrowband (CVSD), as do dialling, ringing, answering and hanging up from the car. `BAM_CALL_NARROWBAND=1` forces narrowband, should wideband give trouble on other hardware.
 
 The goal: when the phone chosen for calls rings, the car shows the call, with the caller's number, and rings. Answering, hanging up and dialling work from the car's buttons. The caller is heard on the car's speakers and hears the car's mic. That is what happens when the phone is paired straight to the car. The car pairs only with the mixer, and the phones pair only with the mixer.
 
