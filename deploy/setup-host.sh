@@ -1,21 +1,23 @@
 #!/usr/bin/env bash
 # One-time root setup for Ubuntu 26.04 Desktop.
-#   sudo bash setup-host.sh [username] [--autologin]
+#   sudo bash setup-host.sh [username] [--autologin] [--port80]
 # --autologin logs the user in on the console (tty1), for a headless host with calls on: obexd
 # (contacts) only runs while the user has an active login on a seat. See docs/calls.md.
+# --port80 lets the mixer, which doesn't run as root, serve the web UI on port 80.
 # Safe to run more than once.
 set -euo pipefail
-USER_NAME= AUTOLOGIN=
+USER_NAME= AUTOLOGIN= PORT80=
 for arg in "$@"; do
   case "$arg" in
     --autologin) AUTOLOGIN=1 ;;
+    --port80) PORT80=1 ;;
     -*) echo "unknown option: $arg"; exit 1 ;;
     *) USER_NAME="$arg" ;;
   esac
 done
 USER_NAME="${USER_NAME:-${SUDO_USER:-}}"
 [ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
-[ -n "$USER_NAME" ] || { echo "usage: sudo bash $0 <username> [--autologin]"; exit 1; }
+[ -n "$USER_NAME" ] || { echo "usage: sudo bash $0 <username> [--autologin] [--port80]"; exit 1; }
 
 CONF=/etc/bluetooth/main.conf
 [ -f "$CONF.orig" ] || cp "$CONF" "$CONF.orig"
@@ -109,6 +111,13 @@ UNIT
   systemctl daemon-reload
   systemctl restart getty@tty1
   echo "✓ $USER_NAME logged in on the console (tty1)"
+fi
+
+# Ports below 1024 need root. Let any user open ports from 80 up, so the mixer can serve on 80.
+if [ -n "$PORT80" ]; then
+  echo "net.ipv4.ip_unprivileged_port_start=80" > /etc/sysctl.d/50-bluetooth-audio-mixer.conf
+  sysctl -q -p /etc/sysctl.d/50-bluetooth-audio-mixer.conf
+  echo "✓ port 80 open to the mixer: set BAM_LISTEN=0.0.0.0:80 in its env file and restart it"
 fi
 
 systemctl daemon-reload

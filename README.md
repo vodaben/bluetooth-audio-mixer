@@ -109,6 +109,7 @@ The mixer runs as your own user, with no root at runtime.
    | Stops the login screen from starting its own WirePlumber | It would hold the sound card and compete for Bluetooth. The login screen has no sound as a result. |
    | Enables linger for the user | PipeWire and the mixer start at boot, before anyone logs in |
    | With `--autologin`: logs the user in on the console (tty1) | For a headless host with calls on: `obexd` only runs while the user has an active login on a seat, so the car gets contacts. See [docs/calls.md](docs/calls.md). |
+   | With `--port80`: lets ordinary users open ports from 80 up (`net.ipv4.ip_unprivileged_port_start=80`) | The mixer doesn't run as root, so it can only serve the web UI on port 80 with this. Then set `BAM_LISTEN=0.0.0.0:80`. |
 
    **Reboot afterwards.** The group change and the login-screen change only apply after a reboot.
 
