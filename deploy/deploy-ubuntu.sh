@@ -22,6 +22,26 @@ cd "$(dirname "$0")/.."
 "${SSH[@]}" "$HOST" "bash -s -- '${CALLS:-}'" <<'REMOTE'
 set -euo pipefail
 CALLS="${1:-}"
+# Packages: PipeWire with Bluetooth, rtkit (real-time audio threads), and obexd for contacts.
+# Installed with passwordless sudo; otherwise the deploy stops and says what to install.
+PKGS="pipewire pipewire-bin wireplumber libspa-0.2-bluetooth rtkit"
+[ "$CALLS" = 1 ] && PKGS="$PKGS bluez-obexd"
+MISSING=
+for p in $PKGS; do
+  dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null | grep -qx installed || MISSING="$MISSING $p"
+done
+INSTALLED=
+if [ -n "$MISSING" ]; then
+  if sudo -n true 2>/dev/null; then
+    echo "Installing:$MISSING"
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq $MISSING >/dev/null
+    INSTALLED=1
+  else
+    echo "Missing packages:$MISSING"
+    echo "Install them on the host, then deploy again: sudo apt-get install$MISSING"
+    exit 1
+  fi
+fi
 mv -f ~/.local/bin/bluetooth-audio-mixer.new ~/.local/bin/bluetooth-audio-mixer
 chmod 0755 ~/.local/bin/bluetooth-audio-mixer
 ENV=~/.config/bluetooth-audio-mixer/env
@@ -32,7 +52,7 @@ if [ ! -f "$ENV" ]; then
 fi
 chmod 0600 "$ENV"
 # Audio config: restart PipeWire/WirePlumber only if it changed (it briefly drops Bluetooth audio).
-AUDIO_CHANGED=
+AUDIO_CHANGED=$INSTALLED
 for f in ~/.config/pipewire/pipewire.conf.d/10-lowlatency.conf ~/.config/wireplumber/wireplumber.conf.d/51-bt-mixer.conf; do
   if cmp -s "$f.new" "$f"; then rm -f "$f.new"; else mv -f "$f.new" "$f"; AUDIO_CHANGED=1; fi
 done
@@ -50,6 +70,9 @@ if [ "$CALLS" = 1 ]; then
     systemctl --user daemon-reload
     systemctl --user add-wants default.target obex.service >/dev/null 2>&1 || true
     systemctl --user restart obex.service || true
+    sleep 1
+    systemctl --user is-active --quiet obex.service ||
+      echo "obexd didn't start, so the car won't get contacts: see journalctl --user -u obex"
   else
     echo "obexd (package bluez-obexd) is not installed: the car won't get contacts"
   fi

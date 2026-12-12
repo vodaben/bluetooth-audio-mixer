@@ -108,6 +108,7 @@ The mixer runs as your own user, with no root at runtime.
    | Adds the user to the `audio` group | With nobody logged in, the login screen owns the sound card, so the mixer's audio would go to *Dummy Output* |
    | Stops the login screen from starting its own WirePlumber | It would hold the sound card and compete for Bluetooth. The login screen has no sound as a result. |
    | Enables linger for the user | PipeWire and the mixer start at boot, before anyone logs in |
+   | With `--autologin`: logs the user in on the console (tty1) | For a headless host with calls on: `obexd` only runs while the user has an active login on a seat, so the car gets contacts. See [docs/calls.md](docs/calls.md). |
 
    **Reboot afterwards.** The group change and the login-screen change only apply after a reboot.
 

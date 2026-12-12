@@ -1,11 +1,21 @@
 #!/usr/bin/env bash
 # One-time root setup for Ubuntu 26.04 Desktop.
-#   sudo bash setup-host.sh [username]
+#   sudo bash setup-host.sh [username] [--autologin]
+# --autologin logs the user in on the console (tty1), for a headless host with calls on: obexd
+# (contacts) only runs while the user has an active login on a seat. See docs/calls.md.
 # Safe to run more than once.
 set -euo pipefail
-USER_NAME="${1:-${SUDO_USER:-}}"
+USER_NAME= AUTOLOGIN=
+for arg in "$@"; do
+  case "$arg" in
+    --autologin) AUTOLOGIN=1 ;;
+    -*) echo "unknown option: $arg"; exit 1 ;;
+    *) USER_NAME="$arg" ;;
+  esac
+done
+USER_NAME="${USER_NAME:-${SUDO_USER:-}}"
 [ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
-[ -n "$USER_NAME" ] || { echo "usage: sudo bash $0 <username>"; exit 1; }
+[ -n "$USER_NAME" ] || { echo "usage: sudo bash $0 <username> [--autologin]"; exit 1; }
 
 CONF=/etc/bluetooth/main.conf
 [ -f "$CONF.orig" ] || cp "$CONF" "$CONF.orig"
@@ -83,6 +93,23 @@ echo "✓ login screen won't start WirePlumber (it has no sound; takes effect af
 # Start the user's services (PipeWire + the mixer) at boot, even before anyone logs in.
 loginctl enable-linger "$USER_NAME"
 echo "✓ linger enabled for $USER_NAME"
+
+# obexd turns its Bluetooth transport on only while the user has an active session on a seat, so
+# with linger alone (nobody logged in) it exits at once and the car gets no contacts. A console
+# login on tty1 gives it one. Anyone at the machine's screen and keyboard gets that user's shell.
+if [ -n "$AUTOLOGIN" ]; then
+  AGETTY=$(command -v agetty)
+  mkdir -p /etc/systemd/system/getty@tty1.service.d
+  cat > /etc/systemd/system/getty@tty1.service.d/50-bluetooth-audio-mixer.conf <<UNIT
+# Installed by bluetooth-audio-mixer: log $USER_NAME in on the console, so obexd runs.
+[Service]
+ExecStart=
+ExecStart=-$AGETTY --autologin $USER_NAME --noreset --noclear - \${TERM}
+UNIT
+  systemctl daemon-reload
+  systemctl restart getty@tty1
+  echo "✓ $USER_NAME logged in on the console (tty1)"
+fi
 
 systemctl daemon-reload
 systemctl restart bluetooth

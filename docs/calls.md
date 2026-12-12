@@ -49,6 +49,8 @@ phone ──HFP──► phone adapter          car adapter ──HFP──► c
    ```bash
    CALLS=1 ./deploy/deploy-ubuntu.sh <user>@<host>
    ```
+
+   It installs `bluez-obexd` if the host has passwordless sudo. `obexd` only runs while the service user has an active login on a seat. On a desktop someone logged in gives it one. On a **headless host**, where only linger keeps the user's services running, it exits as soon as it starts (`No transport driver registered` in `journalctl --user -u obex`), and the car gets no contacts. There, log the user in on the console with `sudo bash setup-host.sh <user> --autologin`. Anyone at the machine's screen and keyboard then gets that user's shell.
 3. In **Phones**, choose the phone under **Calls through the car**.
 4. **Pair the car and the phone again** if they were paired while PipeWire offered hands-free, or before calls were turned on. Each keeps the list of profiles it saw when it paired.
 5. On the phone, allow calls on the mixer: **Phone calls** on Android, and on iPhone **Settings › Bluetooth › (mixer) › Device Type: Car Stereo**.
