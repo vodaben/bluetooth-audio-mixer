@@ -43,6 +43,7 @@ mod pbap;
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const A2DP_SINK: Uuid = Uuid::from_u128(0x0000110b_0000_1000_8000_00805f9b34fb);
+const A2DP_SOURCE: Uuid = Uuid::from_u128(0x0000110a_0000_1000_8000_00805f9b34fb);
 const CSRF_HEADER: &str = "x-requested-with";
 
 // ───────────────────────────── config ─────────────────────────────
@@ -159,10 +160,8 @@ struct Runtime {
     /// Last codec switch attempted on the output (device, codec, when), so a speaker that
     /// refuses a codec isn't asked again every few seconds.
     codec_tried: Option<(Address, String, Instant)>,
-    /// The output connected without a PipeWire sink (no music link) since then.
-    no_sink_since: Option<(Address, Instant)>,
-    /// Last time we asked BlueZ for the output's music link.
-    music_tried: Option<Instant>,
+    /// Devices connected without their music link: since when, and when we last asked for it.
+    no_music: HashMap<Address, (Instant, Option<Instant>)>,
 }
 
 fn is_open(until: Option<Instant>) -> bool {
@@ -508,34 +507,54 @@ impl App {
 
     /// Switch the output link to the codec chosen in the web UI, if the speaker offers it.
     /// `now` skips the retry guard (used right after the choice changes).
-    /// The output can be connected with no music link: when the car's hands-free link comes up
-    /// before WirePlumber has registered its A2DP endpoints (right after boot), BlueZ's A2DP
-    /// connect fails and isn't retried, so the car stays connected and silent. Ask for it again.
-    async fn ensure_music_link(&self, addr: Address) {
+    /// A device can be connected with no music link: when the car's hands-free link comes up
+    /// before WirePlumber has registered its A2DP endpoints (right after boot), or when
+    /// WirePlumber restarts, BlueZ's A2DP link fails or drops and nobody asks again, so the device
+    /// stays connected and silent. Ask for it, after a grace period and not too often.
+    async fn ensure_music_link(&self, adapter: &Adapter, addr: Address, profile: Uuid, what: &str) {
         if calls::audio_active() {
-            return; // don't disturb the car's link during a call
+            return; // don't disturb the links during a call
         }
         let now = Instant::now();
         {
             let mut rt = self.rt.lock().await;
-            let since = match rt.no_sink_since {
-                Some((a, t)) if a == addr => t,
-                _ => {
-                    rt.no_sink_since = Some((addr, now));
-                    now
-                }
-            };
-            if !music_link_due(since, rt.music_tried, now) {
+            let (since, tried) = rt.no_music.entry(addr).or_insert((now, None));
+            if !music_link_due(*since, *tried, now) {
                 return;
             }
-            rt.music_tried = Some(now);
+            *tried = Some(now);
         }
-        let Ok(d) = self.speaker.device(addr) else { return };
-        info!("output {addr} is connected without its music link; connecting it");
-        match tokio::time::timeout(Duration::from_secs(15), d.connect_profile(&A2DP_SINK)).await {
-            Ok(Ok(())) => info!("output {addr}: music link up"),
-            Ok(Err(e)) => warn!("output {addr}: music link: {e}"),
-            Err(_) => warn!("output {addr}: music link: timed out"),
+        let Ok(d) = adapter.device(addr) else { return };
+        info!("{what} {addr} is connected without its music link; connecting it");
+        match tokio::time::timeout(Duration::from_secs(15), d.connect_profile(&profile)).await {
+            Ok(Ok(())) => info!("{what} {addr}: music link up"),
+            Ok(Err(e)) => warn!("{what} {addr}: music link: {e}"),
+            Err(_) => warn!("{what} {addr}: music link: timed out"),
+        }
+    }
+
+    /// Connected phones that offer music but have no PipeWire device: their music link is down.
+    async fn ensure_phone_music(&self) {
+        let all = self.phone.device_addresses().await.unwrap_or_default();
+        let mut phones = Vec::new();
+        for &a in &all {
+            let Ok(d) = self.phone.device(a) else { continue };
+            if d.is_paired().await.unwrap_or(false)
+                && d.is_connected().await.unwrap_or(false)
+                && d.uuids().await.ok().flatten().is_some_and(|u| u.contains(&A2DP_SOURCE))
+            {
+                phones.push(a);
+            }
+        }
+        let mixer = match pw_mixer().await {
+            Ok(m) => m,
+            Err(e) => return warn!("phone music links: {e:#}"),
+        };
+        let missing = missing_music(&phones, &mixer.bt_devices);
+        // Start the grace period afresh next time for phones that have their link or left.
+        self.rt.lock().await.no_music.retain(|a, _| missing.contains(a) || !all.contains(a));
+        for a in missing {
+            self.ensure_music_link(&self.phone, a, A2DP_SOURCE, "phone").await;
         }
     }
 
@@ -664,6 +683,11 @@ async fn background(app: Arc<App>) {
             }
         }
 
+        // Phones, every 10 s: a connected phone should have its music link.
+        if n.is_multiple_of(2) && !app.window_open().await {
+            app.ensure_phone_music().await;
+        }
+
         // Outputs, every 10 s: keep one paired output connected; the first one that connects wins.
         if n.is_multiple_of(2) {
             let (busy, scanning, car_window, sweeping, wait) = {
@@ -684,8 +708,8 @@ async fn background(app: Arc<App>) {
                     }
                     app.reset_backoff().await;
                     match ensure_default_sink(addr).await {
-                        Ok(true) => app.rt.lock().await.no_sink_since = None,
-                        Ok(false) => app.ensure_music_link(addr).await,
+                        Ok(true) => _ = app.rt.lock().await.no_music.remove(&addr),
+                        Ok(false) => app.ensure_music_link(&app.speaker, addr, A2DP_SINK, "output").await,
                         Err(e) => warn!("default sink: {e:#}"),
                     }
                     if let Err(e) = app.ensure_output_codec(addr, false).await {
@@ -858,6 +882,14 @@ struct Mixer {
     streams: Vec<Node>,
     /// Bluetooth devices that play our mix, with the codecs they offer.
     cards: Vec<Card>,
+    /// Addresses (upper case) of every Bluetooth device PipeWire has, phones included. A device
+    /// is there only while its music link is up.
+    bt_devices: Vec<String>,
+}
+
+/// The phones that PipeWire has no device for.
+fn missing_music(phones: &[Address], pw_devices: &[String]) -> Vec<Address> {
+    phones.iter().copied().filter(|a| !pw_devices.contains(&a.to_string())).collect()
 }
 
 /// A Bluetooth output as PipeWire sees it (a "card"), and the A2DP codecs it can switch between.
@@ -933,6 +965,9 @@ async fn pw_mixer() -> Result<Mixer> {
             let props = &o["info"]["props"];
             if props["device.api"] != "bluez5" {
                 continue;
+            }
+            if let Some(a) = props["api.bluez5.address"].as_str() {
+                mixer.bt_devices.push(a.to_uppercase());
             }
             let params = &o["info"]["params"];
             let codecs: Vec<CodecOpt> = params["EnumProfile"]
@@ -1738,6 +1773,16 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phones_without_music() {
+        let a: Address = "B0:5A:44:DA:6F:F0".parse().unwrap();
+        let b: Address = "80:B9:89:64:DE:2A".parse().unwrap();
+        // PipeWire has a device only for phones whose music link is up.
+        let pw = vec!["80:B9:89:64:DE:2A".to_string(), "4C:FC:AA:98:9D:F4".to_string()];
+        assert_eq!(missing_music(&[a, b], &pw), vec![a]);
+        assert_eq!(missing_music(&[b], &pw), Vec::<Address>::new());
+    }
 
     #[test]
     fn music_link_retry_timing() {
