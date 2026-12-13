@@ -159,6 +159,10 @@ struct Runtime {
     /// Last codec switch attempted on the output (device, codec, when), so a speaker that
     /// refuses a codec isn't asked again every few seconds.
     codec_tried: Option<(Address, String, Instant)>,
+    /// The output connected without a PipeWire sink (no music link) since then.
+    no_sink_since: Option<(Address, Instant)>,
+    /// Last time we asked BlueZ for the output's music link.
+    music_tried: Option<Instant>,
 }
 
 fn is_open(until: Option<Instant>) -> bool {
@@ -504,6 +508,37 @@ impl App {
 
     /// Switch the output link to the codec chosen in the web UI, if the speaker offers it.
     /// `now` skips the retry guard (used right after the choice changes).
+    /// The output can be connected with no music link: when the car's hands-free link comes up
+    /// before WirePlumber has registered its A2DP endpoints (right after boot), BlueZ's A2DP
+    /// connect fails and isn't retried, so the car stays connected and silent. Ask for it again.
+    async fn ensure_music_link(&self, addr: Address) {
+        if calls::audio_active() {
+            return; // don't disturb the car's link during a call
+        }
+        let now = Instant::now();
+        {
+            let mut rt = self.rt.lock().await;
+            let since = match rt.no_sink_since {
+                Some((a, t)) if a == addr => t,
+                _ => {
+                    rt.no_sink_since = Some((addr, now));
+                    now
+                }
+            };
+            if !music_link_due(since, rt.music_tried, now) {
+                return;
+            }
+            rt.music_tried = Some(now);
+        }
+        let Ok(d) = self.speaker.device(addr) else { return };
+        info!("output {addr} is connected without its music link; connecting it");
+        match tokio::time::timeout(Duration::from_secs(15), d.connect_profile(&A2DP_SINK)).await {
+            Ok(Ok(())) => info!("output {addr}: music link up"),
+            Ok(Err(e)) => warn!("output {addr}: music link: {e}"),
+            Err(_) => warn!("output {addr}: music link: timed out"),
+        }
+    }
+
     async fn ensure_output_codec(&self, addr: Address, now: bool) -> Result<()> {
         let Some(want) = self.persisted.lock().await.output_codec.clone() else { return Ok(()) };
         if calls::audio_active() {
@@ -648,8 +683,10 @@ async fn background(app: Arc<App>) {
                         app.free_speaker_adapter(addr).await;
                     }
                     app.reset_backoff().await;
-                    if let Err(e) = ensure_default_sink(addr).await {
-                        warn!("default sink: {e:#}");
+                    match ensure_default_sink(addr).await {
+                        Ok(true) => app.rt.lock().await.no_sink_since = None,
+                        Ok(false) => app.ensure_music_link(addr).await,
+                        Err(e) => warn!("default sink: {e:#}"),
                     }
                     if let Err(e) = app.ensure_output_codec(addr, false).await {
                         warn!("output codec: {e:#}");
@@ -955,16 +992,26 @@ async fn pw_mixer() -> Result<Mixer> {
     Ok(mixer)
 }
 
-async fn ensure_default_sink(addr: Address) -> Result<()> {
+/// Make the output's sink the default. Returns false if PipeWire has no sink for it.
+async fn ensure_default_sink(addr: Address) -> Result<bool> {
     let prefix = format!("bluez_output.{}", mac_key(addr));
     let mixer = pw_mixer().await?;
-    if let Some(n) = mixer.sinks.iter().find(|n| n.name.starts_with(&prefix)) {
-        if !n.is_default {
-            run("wpctl", &["set-default", &n.id.to_string()]).await?;
-            info!("default sink -> {} ({})", n.desc, n.id);
-        }
+    let Some(n) = mixer.sinks.iter().find(|n| n.name.starts_with(&prefix)) else { return Ok(false) };
+    if !n.is_default {
+        run("wpctl", &["set-default", &n.id.to_string()]).await?;
+        info!("default sink -> {} ({})", n.desc, n.id);
     }
-    Ok(())
+    Ok(true)
+}
+
+/// How long a connected output may go without a sink before we ask for its music link, and how
+/// long to wait between asks. A sink normally appears within a second or two of connecting.
+const MUSIC_GRACE: Duration = Duration::from_secs(8);
+const MUSIC_RETRY: Duration = Duration::from_secs(30);
+
+fn music_link_due(missing_since: Instant, last_try: Option<Instant>, now: Instant) -> bool {
+    now.duration_since(missing_since) >= MUSIC_GRACE
+        && last_try.is_none_or(|t| now.duration_since(t) >= MUSIC_RETRY)
 }
 
 // ───────────────────────────── phone codecs ─────────────────────────────
@@ -1691,6 +1738,19 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn music_link_retry_timing() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        // A sink that is just slow to appear gets a grace period.
+        assert!(!music_link_due(t0, None, t0));
+        assert!(!music_link_due(t0, None, t0 + s(7)));
+        assert!(music_link_due(t0, None, t0 + s(8)));
+        // After a try, wait before asking again.
+        assert!(!music_link_due(t0, Some(t0 + s(8)), t0 + s(20)));
+        assert!(music_link_due(t0, Some(t0 + s(8)), t0 + s(38)));
+    }
 
     #[test]
     fn codec_from_profile() {
