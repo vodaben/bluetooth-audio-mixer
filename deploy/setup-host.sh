@@ -92,6 +92,50 @@ ConditionUser=!gdm-greeter
 WP
 echo "✓ login screen won't start WirePlumber (it has no sound; takes effect after a reboot)"
 
+# Keep each adapter the central on its links. An iPhone makes itself central, so the phone
+# adapter ends up central on one link and peripheral on another. Under two incoming streams
+# the RTL8851BU then loses fragments: music stutters and BlueZ drops the link. So adapters ask
+# to be central when a device connects (link mode) and refuse role switches (link policy).
+# The kernel resets the link policy on every power-on, so a service applies it again each time.
+cat > /usr/local/sbin/bluetooth-audio-mixer-links <<'LINKS'
+#!/bin/sh
+# Installed by bluetooth-audio-mixer: adapters stay central (see setup-host.sh).
+apply() {
+  for h in /sys/class/bluetooth/hci*; do
+    [ -e "$h" ] || continue
+    n=${h##*/}
+    case $n in *:*) continue ;; esac
+    hciconfig "$n" lm accept,central 2>/dev/null
+    hciconfig "$n" lp hold,sniff 2>/dev/null
+  done
+}
+apply
+dbus-monitor --system "type='signal',sender='org.bluez',interface='org.freedesktop.DBus.Properties',member='PropertiesChanged',arg0='org.bluez.Adapter1'" |
+  while read -r line; do
+    case $line in *'"Powered"'*) sleep 1; apply ;; esac
+  done
+LINKS
+chmod 0755 /usr/local/sbin/bluetooth-audio-mixer-links
+cat > /etc/systemd/system/bluetooth-audio-mixer-links.service <<'UNIT'
+# Installed by bluetooth-audio-mixer: keep Bluetooth adapters central on their links.
+[Unit]
+Description=Bluetooth Audio Mixer: keep adapters central on their links
+After=bluetooth.service
+Wants=bluetooth.service
+
+[Service]
+ExecStart=/usr/local/sbin/bluetooth-audio-mixer-links
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=bluetooth.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now bluetooth-audio-mixer-links.service >/dev/null 2>&1
+systemctl restart bluetooth-audio-mixer-links.service
+echo "✓ adapters stay central on their links (bluetooth-audio-mixer-links.service)"
+
 # Start the user's services (PipeWire + the mixer) at boot, even before anyone logs in.
 loginctl enable-linger "$USER_NAME"
 echo "✓ linger enabled for $USER_NAME"

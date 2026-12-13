@@ -107,6 +107,7 @@ The mixer runs as your own user, with no root at runtime.
    | Ignores lid close and disables suspend and hibernate | The login screen otherwise suspends the machine after about 20 minutes with nobody logged in |
    | Adds the user to the `audio` group | With nobody logged in, the login screen owns the sound card, so the mixer's audio would go to *Dummy Output* |
    | Stops the login screen from starting its own WirePlumber | It would hold the sound card and compete for Bluetooth. The login screen has no sound as a result. |
+   | Keeps every adapter the central on its links (`bluetooth-audio-mixer-links.service`: link mode `accept,central`, no role switches) | An iPhone makes itself central, so the phone adapter would follow two clocks at once. With two phones streaming, the adapter then loses packets: music stutters and the link drops. The kernel resets the policy whenever an adapter powers on, so the service applies it again each time. |
    | Enables linger for the user | PipeWire and the mixer start at boot, before anyone logs in |
    | With `--autologin`: logs the user in on the console (tty1) | For a headless host with calls on: `obexd` only runs while the user has an active login on a seat, so the car gets contacts. See [docs/calls.md](docs/calls.md). |
    | With `--port80`: lets ordinary users open ports from 80 up (`net.ipv4.ip_unprivileged_port_start=80`) | The mixer doesn't run as root, so it can only serve the web UI on port 80 with this. Then set `BAM_LISTEN=0.0.0.0:80`. |
