@@ -70,6 +70,7 @@
            border-radius: 8px; background: var(--card); color: var(--text); }
   .pick { display: grid; grid-template-columns: max-content 1fr; gap: 8px 12px; align-items: center; margin: 4px 0 10px; }
   #forwarded .kv { border-top: 1px solid var(--line); margin-top: 8px; }
+  .subhead { margin: 14px 0 4px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 14px; font-weight: 620; }
   .err { color: var(--bad); font-size: 12.5px; margin-top: 6px; }
   .track { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .track .meta { margin-left: 2px; }
@@ -92,6 +93,10 @@
       <select id="outcodec" style="flex: none; width: auto"></select>
       <span class="meta" id="outcodec-note"></span>
     </div>
+    <h3 class="subhead">Add an output</h3>
+    <div class="sub">Put a speaker in pairing mode, then scan. A car stereo that can be made visible works too; if it only searches for phones, press <b>Let a car find the mixer</b> instead. Scanning can briefly stutter playback.</div>
+    <div class="bar" id="scanbar"></div>
+    <div id="speakers"></div>
     <div class="bar" id="carbar" style="margin-top: 10px"></div>
     <form class="bar" id="carform" style="margin-top: 10px">
       <button class="primary" type="submit">Let a car find the mixer</button>
@@ -141,15 +146,6 @@
     </div>
     <div class="meta" id="calls-status"></div>
     <details id="calls-log" hidden><summary class="meta">Recent call events</summary><div class="meta" id="calls-events"></div></details>
-  </div>
-  </details>
-
-  <details class="card" id="card-find" open>
-    <summary><h2>🔎 Find a speaker</h2><span class="sum" id="sum-find"></span></summary>
-    <div class="body">
-    <div class="sub">Put the speaker in pairing mode, then scan. A car stereo that can be made visible works too; if it only searches for phones, use <b>Let a car find the mixer</b> above instead. Scanning can briefly stutter playback.</div>
-    <div class="bar" id="scanbar"></div>
-    <div id="speakers"></div>
   </div>
   </details>
 
@@ -431,9 +427,8 @@ function render(s) {
   // One-line status shown in each card header (handy when the card is collapsed)
   const nConn = s.phones.filter((d) => d.connected).length;
   $("sum-output").textContent = (out ? `${out.alias || out.name || out.addr} · ${out.connected ? "connected" : "not connected"}` : "not set")
-    + (cw > 0 ? ` · car pairing ${cw}s` : "");
+    + (cw > 0 ? ` · car pairing ${cw}s` : "") + (sc > 0 ? ` · scanning ${sc}s` : "");
   $("sum-phones").textContent = `${nConn} connected · ${s.phones.length} paired` + (w > 0 ? ` · pairing ${w}s` : "");
-  $("sum-find").textContent = sc > 0 ? `scanning ${sc}s` : "";
   const nowPlaying = s.phones.filter((p) => p.connected && p.playing && p.playing.status === "playing");
   $("sum-mixer").textContent = (s.mixer.streams.length ? `${s.mixer.streams.length} streaming` : "idle")
     + (nowPlaying.length === 1 ? ` · ${trackText(nowPlaying[0])}` : nowPlaying.length > 1 ? ` · ${nowPlaying.length} playing` : "");

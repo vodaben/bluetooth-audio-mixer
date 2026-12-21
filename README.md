@@ -30,9 +30,8 @@ Each section is a card you can collapse; the header of each shows a one-line sta
 
 | Card | What it does |
 |---|---|
-| **Output** | The current speaker or car stereo, its codec and connection state. Connect, disconnect or unset it. **Codec** picks the codec for the output link from the ones the speaker offers (SBC has the least delay, AAC usually sounds a little better), or Auto. **Let a car find the mixer** opens a pairing window on the output adapter. Rename the output adapter (the name the speaker or car sees). **Track info on the output** previews the track info the mixer sends the output, with buttons that press the car's media buttons, to test where they go. |
+| **Output** | The current speaker or car stereo, its codec and connection state. Connect, disconnect or unset it. **Codec** picks the codec for the output link from the ones the speaker offers (SBC has the least delay, AAC usually sounds a little better), or Auto. **Let a car find the mixer** opens a pairing window on the output adapter. Rename the output adapter (the name the speaker or car sees). **Track info on the output** previews the track info the mixer sends the output, with buttons that press the car's media buttons, to test where they go. **Add an output** scans on the output adapter and lists what it finds by name: pair, connect, **Use as output**, or unpair. |
 | **Phones** | **Pair a new phone** opens the pairing window and shows the pairing code. Set the discoverable name. **Codec** offers phones AAC or SBC, or SBC only for less delay; changing it restarts WirePlumber, and SBC only applies to the output link too. Phones are listed in a call first, then playing, streaming, connected and the rest, by name within each. Trust, disconnect or remove phones. **Contacts for the car** picks the phone whose contacts and recent calls the car gets. **Primary phone** picks the phone whose calls go through the car and that gets the car's media buttons when no phone is playing, and shows the call status. |
-| **Find a speaker** | Scans on the speaker adapter, listing devices by name. Pair, connect, **Use as output**, or unpair. |
 | **Mixer** | Master volume, plus volume and mute for each phone stream, with the codec in use and what the phone is playing (title, artist, album and app, as the phone sends them over AVRCP). |
 | **Advanced** | Choose which adapter faces the phones and which faces the speaker, or swap them. Saving restarts the mixer. |
 | **System** | Each adapter's hardware, state and audio profiles; BlueZ, PipeWire and WirePlumber versions; host OS, kernel and uptime. |
@@ -148,7 +147,7 @@ You can switch adapters later in **Advanced** without editing the env file.
 
 ### Music
 
-1. In **Find a speaker**, put your speaker in pairing mode, scan, then press **Use as output**.
+1. In **Output**, under **Add an output**, put your speaker in pairing mode, scan, then press **Use as output**.
 2. In **Phones**, press **Pair a new phone**, then pair from the phone's Bluetooth settings within two minutes. Check the code on the phone matches the one in the UI.
 3. On each phone, choose the mixer as the audio output and press play. Each phone gets its own slider in **Mixer**.
 
@@ -157,7 +156,7 @@ You can switch adapters later in **Advanced** without editing the env file.
 A car stereo receives audio the way a speaker does, but it usually expects to find a phone, not to be found. There are two ways to pair:
 
 - **The car searches.** In **Output**, press **Let a car find the mixer**. For two minutes, the output adapter is discoverable under its adapter name. On the car, add a new phone or device and choose that name. If the car shows a code, check it matches the one in the UI. Older cars ask for a PIN, which is the one next to the button (default `0000`, or `BAM_CAR_PIN`); change it before opening the window if your car insists on its own. Once the car pairs, it becomes the output, and the mixer reconnects to it like a speaker.
-- **The mixer searches.** If the car can be made visible ("discoverable" or "pairing mode" in its Bluetooth menu), scan for it in **Find a speaker** and press **Use as output**.
+- **The mixer searches.** If the car can be made visible ("discoverable" or "pairing mode" in its Bluetooth menu), scan for it under **Add an output** and press **Use as output**.
 
 The output adapter announces itself with the device class from `/etc/bluetooth/main.conf`, which `setup-host.sh` sets to *Loudspeaker*. Some head units list only phones when they search. If yours doesn't show the mixer, try presenting the output adapter as a smartphone until bluetoothd next restarts, and open the window again:
 
@@ -204,7 +203,7 @@ These live in the state file and are reapplied when the service starts.
 
 | Key | Set in | Meaning |
 |---|---|---|
-| `output` | Find a speaker | MAC of the speaker to keep connected |
+| `output` | Output | MAC of the speaker to keep connected |
 | `name` | Phones | Phone adapter's discoverable name. Empty means the host's name. |
 | `output_name` | Output | Output adapter's name |
 | `contacts_phone` | Phones | MAC of the phone whose contacts the car gets |
