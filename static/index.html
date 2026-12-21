@@ -69,6 +69,7 @@
   select { font: inherit; font-size: 13.5px; flex: 1; min-width: 0; padding: 5px 8px; border: 1px solid var(--line);
            border-radius: 8px; background: var(--card); color: var(--text); }
   .pick { display: grid; grid-template-columns: max-content 1fr; gap: 8px 12px; align-items: center; margin: 4px 0 10px; }
+  #forwarded .kv { border-top: 1px solid var(--line); margin-top: 8px; }
   .err { color: var(--bad); font-size: 12.5px; margin-top: 6px; }
   .track { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .track .meta { margin-left: 2px; }
@@ -85,6 +86,7 @@
     <div class="body">
     <div class="sub">A speaker or car stereo, connected through the output adapter. The mixer keeps trying every paired output; the first one that connects plays.</div>
     <div id="output"></div>
+    <div id="forwarded"></div>
     <div class="bar" style="margin-top: 10px">
       <label class="meta" for="outcodec">Codec</label>
       <select id="outcodec" style="flex: none; width: auto"></select>
@@ -252,6 +254,16 @@ function render(s) {
              ? `Not connected — ${s.reconnect_failures} failed attempt${s.reconnect_failures > 1 ? "s" : ""}, retrying in ${s.reconnect_in}s. If it's AirPods or Beats, another Apple device may be taking them back.`
              : "Not connected — reconnecting…")}</div>`
     : `<div class="empty">No output set. Scan for a speaker below and press <b>Use as output</b>, or press <b>Let a car find the mixer</b>.</div>`;
+
+  // Track info the output is shown (AVRCP), exactly as sent
+  const fw = s.forwarded;
+  $("forwarded").innerHTML = fw && out
+    ? kv("Track info on the output", fw.now.title
+        ? [["Status", { Playing: "▶ Playing", Paused: "⏸ Paused" }[fw.now.status] || "⏹ Stopped"],
+           ["Title", fw.now.title], ["Artist", fw.now.artist], ["Album", fw.now.album]]
+        : [["Status", "Nothing playing"]])
+      + (fw.error ? `<div class="err">Not sent to the output: ${esc(fw.error)}</div>` : "")
+    : "";
 
   // Output codec: Auto, or one the speaker offers
   const card = out && s.mixer.cards.find((c) => c.addr === out.addr);

@@ -39,6 +39,7 @@ use tracing::{error, info, warn};
 
 mod calls;
 mod contacts;
+mod forward;
 mod pbap;
 mod playing;
 
@@ -1423,6 +1424,7 @@ async fn api_state(State(app): State<Arc<App>>) -> ApiResult {
         "contacts": json!({ "phone": app.persisted.lock().await.contacts_phone, "status": contacts::status() }),
         "calls": json!({ "phone": app.persisted.lock().await.calls_phone, "relay": calls::status() }),
         "speakers": speakers,
+        "forwarded": forward::status(),
         "mixer": mixer,
         "mixer_error": mixer_error,
         "output_codec": app.persisted.lock().await.output_codec,
@@ -1741,6 +1743,8 @@ async fn main() -> Result<()> {
     let app = Arc::new(App { cfg, session: session.clone(), phone, speaker, persisted: Mutex::new(persisted), rt: Mutex::new(Runtime::default()), started: Instant::now() });
     let _agent = register_agent(&session, &app).await.context("registering pairing agent")?;
     tokio::spawn(background(app.clone()));
+    // Show the car or speaker what the phones are playing.
+    forward::start(app.clone());
     // The car reads the contacts copy from us. A failure leaves everything else working.
     if let Err(e) = pbap::start(app.clone()).await {
         error!("contacts for the car not served: {e:#}");

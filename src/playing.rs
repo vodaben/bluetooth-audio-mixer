@@ -27,7 +27,7 @@ pub struct Track {
 
 static BUS: Mutex<Option<Arc<SyncConnection>>> = Mutex::const_new(None);
 
-async fn system_bus() -> Result<Arc<SyncConnection>> {
+pub async fn system_bus() -> Result<Arc<SyncConnection>> {
     let mut bus = BUS.lock().await;
     if let Some(c) = bus.as_ref() {
         return Ok(c.clone());
