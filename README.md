@@ -53,11 +53,16 @@ Each section is a card you can collapse; the header of each shows a one-line sta
 
 ## Tested devices and platform
 
-| | Tested with | Why |
-|---|---|---|
-| **Computer** | An x86 PC (64-bit) | The prebuilt `linux-amd64` release and the build container target it. Any desktop or mini PC has the USB ports for two adapters and runs Ubuntu Desktop as is, and mixing phones or relaying a call is light work for it. |
-| **Operating system** | Ubuntu 26.04 | It ships the versions the mixer is built against: PipeWire 1.6, WirePlumber 0.5.13 and BlueZ 5.85, with the drivers and firmware for the adapters below. As an LTS release it stays supported for years, which suits a machine that is set up once and left running. |
-| **Bluetooth** | 2× TP-Link TX10UB (USB) | Two identical adapters, so either one can face the phones or the speaker, and swapping them in **Advanced** changes nothing else. They carry call voice both ways in wideband (mSBC) as well as narrowband (CVSD), which calls through the car need. Being USB, they fit any PC and can sit where reception is best. |
+| Hardware | Operating system | Bluetooth adapters | Release archive |
+|---|---|---|---|
+| An x86 PC (64-bit) | Ubuntu 26.04 Desktop | 2× TP-Link TX10UB (USB) | `linux-amd64` |
+| Radxa ZERO 3W (Rockchip RK3566, 64-bit ARM) | Armbian with Ubuntu 26.04, minimal image | 2× TP-Link TX10UB (USB) | `linux-arm64` |
+
+Calls through the car, with wideband (mSBC) and narrowband (CVSD) voice, were tested with an iPhone and a Tesla.
+
+- **Hardware.** Mixing phones or relaying a call is light work, so a small board does as well as a PC. Each needs room for two USB adapters. On the Radxa ZERO 3W, the board's own Bluetooth stays unused; the mixer runs on the two USB adapters.
+- **Operating system.** Ubuntu 26.04 ships the versions the mixer is built against: PipeWire 1.6, WirePlumber 0.5.13 and BlueZ 5.85, with the drivers and firmware for the adapters. As an LTS release it stays supported for years, which suits a machine that is set up once and left running. Armbian's minimal image is the same release without a desktop.
+- **Bluetooth.** Two identical adapters, so either one can face the phones or the speaker, and swapping them in **Advanced** changes nothing else. They carry call voice both ways in wideband as well as narrowband, which calls through the car need. Being USB, they can sit where reception is best.
 
 Other hardware may work, but hasn't been tested. Call voice depends most on the adapters: if wideband calls give trouble, `BAM_CALL_NARROWBAND=1` forces narrowband.
 
