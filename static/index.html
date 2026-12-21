@@ -69,7 +69,11 @@
   select { font: inherit; font-size: 13.5px; flex: 1; min-width: 0; padding: 5px 8px; border: 1px solid var(--line);
            border-radius: 8px; background: var(--card); color: var(--text); }
   .pick { display: grid; grid-template-columns: max-content 1fr; gap: 8px 12px; align-items: center; margin: 4px 0 10px; }
+  #forwarded .kv { border-top: 1px solid var(--line); margin-top: 8px; }
+  .subhead { margin: 14px 0 4px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 14px; font-weight: 620; }
   .err { color: var(--bad); font-size: 12.5px; margin-top: 6px; }
+  .track { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .track .meta { margin-left: 2px; }
 </style>
 </head>
 <body>
@@ -83,11 +87,16 @@
     <div class="body">
     <div class="sub">A speaker or car stereo, connected through the output adapter. The mixer keeps trying every paired output; the first one that connects plays.</div>
     <div id="output"></div>
+    <div id="forwarded"></div>
     <div class="bar" style="margin-top: 10px">
       <label class="meta" for="outcodec">Codec</label>
       <select id="outcodec" style="flex: none; width: auto"></select>
       <span class="meta" id="outcodec-note"></span>
     </div>
+    <h3 class="subhead">Add an output</h3>
+    <div class="sub">Put a speaker in pairing mode, then scan. A car stereo that can be made visible works too; if it only searches for phones, press <b>Let a car find the mixer</b> instead. Scanning can briefly stutter playback.</div>
+    <div class="bar" id="scanbar"></div>
+    <div id="speakers"></div>
     <div class="bar" id="carbar" style="margin-top: 10px"></div>
     <form class="bar" id="carform" style="margin-top: 10px">
       <button class="primary" type="submit">Let a car find the mixer</button>
@@ -125,15 +134,18 @@
       <button type="button" class="namereset" title="Use the host's name">Reset</button>
     </form>
     <div id="phones"></div>
-  </div>
-  </details>
-
-  <details class="card" id="card-find" open>
-    <summary><h2>🔎 Find a speaker</h2><span class="sum" id="sum-find"></span></summary>
-    <div class="body">
-    <div class="sub">Put the speaker in pairing mode, then scan. A car stereo that can be made visible works too; if it only searches for phones, use <b>Let a car find the mixer</b> above instead. Scanning can briefly stutter playback.</div>
-    <div class="bar" id="scanbar"></div>
-    <div id="speakers"></div>
+    <div class="bar">
+      <label class="meta" for="contacts-phone">Contacts for the car</label>
+      <select id="contacts-phone"></select>
+      <button type="button" id="contacts-sync">Copy now</button>
+    </div>
+    <div class="meta" id="contacts-status"></div>
+    <div class="bar" style="margin-top: 10px">
+      <label class="meta" for="calls-phone" title="Its calls go through the car. The car's play and skip buttons go to it when no phone is playing.">Primary phone</label>
+      <select id="calls-phone"></select>
+    </div>
+    <div class="meta" id="calls-status"></div>
+    <details id="calls-log" hidden><summary class="meta">Recent call events</summary><div class="meta" id="calls-events"></div></details>
   </div>
   </details>
 
@@ -207,6 +219,18 @@ function devLine(d, extra = "") {
   return `<div class="grow"><div class="name">${esc(label)}${extra}</div><div class="meta">${esc(bits.join(" · "))}</div></div>`;
 }
 
+// What a phone is playing (AVRCP): "▶ Title — Artist", or "" if it sends nothing.
+function trackText(p) {
+  const t = p && p.playing;
+  if (!t) return "";
+  return (t.status === "playing" ? "▶ " : "⏸ ") + [t.title, t.artist].filter(Boolean).join(" — ");
+}
+function trackLine(p) {
+  const t = p && p.playing;
+  if (!t) return "";
+  const extra = [t.album, t.app].filter(Boolean).join(" · ");
+  return `<div class="track" title="${esc([t.title, t.artist, t.album, t.app].filter(Boolean).join("\n"))}">${esc(trackText(p))}${extra ? `<span class="meta"> · ${esc(extra)}</span>` : ""}</div>`;
+}
 function render(s) {
   const pa = s.phone_adapter, sa = s.speaker_adapter;
   $("chips").innerHTML =
@@ -226,6 +250,19 @@ function render(s) {
              ? `Not connected — ${s.reconnect_failures} failed attempt${s.reconnect_failures > 1 ? "s" : ""}, retrying in ${s.reconnect_in}s. If it's AirPods or Beats, another Apple device may be taking them back.`
              : "Not connected — reconnecting…")}</div>`
     : `<div class="empty">No output set. Scan for a speaker below and press <b>Use as output</b>, or press <b>Let a car find the mixer</b>.</div>`;
+
+  // Track info the output is shown (AVRCP), exactly as sent
+  const fw = s.forwarded;
+  $("forwarded").innerHTML = fw && out
+    ? kv("Track info on the output", fw.now.title
+        ? [["Status", { Playing: "▶ Playing", Paused: "⏸ Paused" }[fw.now.status] || "⏹ Stopped"],
+           ["Title", fw.now.title], ["Artist", fw.now.artist], ["Album", fw.now.album]]
+        : [["Status", "Nothing playing"]])
+      + (fw.error ? `<div class="err">Not sent to the output: ${esc(fw.error)}</div>` : "")
+      + `<div class="bar" style="margin-top: 4px"><span class="meta" title="Sends what the car's buttons send: to the playing phone, or to the primary phone when none is playing">Test the car's buttons</span>
+         <div class="btns">${[["Previous", "⏮"], ["Play", "▶"], ["Pause", "⏸"], ["Stop", "⏹"], ["Next", "⏭"]]
+           .map(([c, i]) => `<button data-act="media/${c}" title="${c}">${i}</button>`).join("")}</div></div>`
+    : "";
 
   // Output codec: Auto, or one the speaker offers
   const card = out && s.mixer.cards.find((c) => c.addr === out.addr);
@@ -284,25 +321,80 @@ function render(s) {
 
   // Phones
   const streaming = new Set(s.mixer.streams.map((n) => n.name));
-  $("phones").innerHTML = s.phones.length
-    ? s.phones.map((d) => {
-        const live = [...streaming].some((n) => n.includes(macKey(d.addr)));
-        const status = d.connected ? (live ? "🎵 streaming" : "connected, idle") : "not connected";
+  const isLive = (d) => [...streaming].some((n) => n.includes(macKey(d.addr)));
+  // In a call: only the phone whose calls go through the car is known to be.
+  const rp = s.calls && s.calls.relay && s.calls.relay.phone;
+  const calling = rp && (rp.call || rp.callsetup > 0) ? rp.address : null;
+  // Calling, playing, streaming, connected, others; by name within each.
+  const phoneRank = (d) => !d.connected ? 4 : d.addr === calling ? 0
+    : d.playing && ["playing", "forward-seek", "reverse-seek"].includes(d.playing.status) ? 1 : isLive(d) ? 2 : 3;
+  const phoneLabel = (d) => d.alias || d.name || d.addr;
+  const phonesSorted = s.phones.slice().sort((a, b) => phoneRank(a) - phoneRank(b)
+    || phoneLabel(a).localeCompare(phoneLabel(b), undefined, { sensitivity: "base" }) || a.addr.localeCompare(b.addr));
+  $("phones").innerHTML = phonesSorted.length
+    ? phonesSorted.map((d) => {
+        const live = isLive(d);
+        const status = !d.connected ? "not connected" : d.addr === calling ? "📞 in a call" : live ? "🎵 streaming" : "connected, idle";
         return `<div class="row"><span class="dot ${d.connected ? (live ? "on" : "mid") : ""}"></span>
           <div class="grow"><div class="name">${esc(d.alias || d.name || d.addr)}${d.trusted ? "" : '<span class="badge">untrusted</span>'}</div>
-          <div class="meta">${esc(d.addr)} · ${esc(status)}</div></div>
+          ${d.connected ? trackLine(d) : ""}<div class="meta">${esc(d.addr)} · ${esc(status)}</div></div>
           <div class="btns">${d.trusted ? "" : `<button data-act="phone/${d.addr}/trust">Trust</button>`}
           ${d.connected ? `<button data-act="phone/${d.addr}/disconnect">Disconnect</button>` : ""}
           <button class="danger" data-act="phone/${d.addr}/remove" data-confirm="Remove this phone?">Remove</button></div></div>`;
       }).join("")
     : `<div class="empty">No phones paired yet.</div>`;
 
+  // Contacts for the car
+  const cs = $("contacts-phone"), c = s.contacts || {}, st = c.status || {};
+  if (document.activeElement !== cs) {
+    cs.innerHTML = `<option value="">None</option>` + s.phones
+      .map((d) => `<option value="${esc(d.addr)}">${esc(d.alias || d.name || d.addr)}</option>`).join("");
+    cs.value = c.phone || "";
+  }
+  $("contacts-sync").hidden = !c.phone;
+  $("contacts-status").textContent = !c.phone
+    ? "The car gets no contacts or recent calls."
+    : st.syncing ? "Copying contacts from the phone…"
+    : st.error ? `Couldn't copy: ${st.error}`
+    : st.synced_at ? `The car gets ${st.contacts} contacts and ${st.calls} recent calls, copied ${new Date(st.synced_at * 1000).toLocaleString()}.`
+    : "Copies when the phone connects.";
+
+  // Primary phone: calls through the car, and the car's buttons when no phone is playing
+  const ks = $("calls-phone"), k = s.calls || {}, r = k.relay || {};
+  if (document.activeElement !== ks) {
+    ks.innerHTML = `<option value="">None (calls stay on the phones)</option>` + s.phones
+      .map((d) => `<option value="${esc(d.addr)}">${esc(d.alias || d.name || d.addr)}</option>`).join("");
+    ks.value = k.phone || "";
+  }
+  const phoneName = (a) => { const d = s.phones.find((p) => p.addr === a); return d ? (d.alias || d.name || a) : a; };
+  const mmss = (t) => `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
+  const ph = r.phone, car = r.car, au = r.audio;
+  $("calls-status").textContent = !r.enabled ? "Calls through the car are off (set BAM_CALL_RELAY=1 in the env file and restart the mixer). The primary phone still gets the car's buttons when no phone is playing."
+    : r.error && !car ? `Not working: ${r.error}`
+    : !k.phone ? "No phone chosen: calls stay on the phones."
+    : !car ? "Waiting for the car's hands-free link. It connects when the car connects to the mixer."
+    : !car.ready ? "The car is connecting its hands-free link…"
+    : !ph ? `Car ready${car.wideband ? " (wideband)" : ""}. Waiting for ${phoneName(k.phone)}: it connects when the phone is connected to the mixer.`
+    : !ph.ready ? `Setting up the hands-free link with ${phoneName(k.phone)}…`
+    : au && au.flowing ? `📞 In a call, voice ${au.codec}, ${mmss(au.seconds)}.`
+    : ph.call ? "📞 In a call, connecting the voice to the car…"
+    : ph.callsetup === 1 ? `📞 Incoming call${ph.caller ? " from " + ph.caller : ""}: ringing in the car.`
+    : ph.callsetup >= 2 ? "📞 Calling…"
+    : `Ready: calls on ${phoneName(ph.address)} go through the car (${ph.wideband ? "wideband" : "narrowband"}). Signal ${ph.signal}/5, battery ${ph.battery}/5.`;
+  const ev = r.events || [];
+  $("calls-log").hidden = !ev.length;
+  $("calls-events").innerHTML = ev.slice().reverse()
+    .map((e) => `<div>${esc(new Date(e.at * 1000).toLocaleTimeString())} · ${esc(e.text)}</div>`).join("");
+
   // Scan
   const sc = s.scan_remaining;
   $("scanbar").innerHTML = sc > 0
     ? `<button data-act="scan/stop">Stop scan</button><span>Scanning… <span class="count">${sc}s</span></span>`
     : `<button class="primary" data-act="scan">Scan for speakers</button>`;
-  const list = s.speakers.filter((d) => !d.is_output);
+  // By name, A–Z ignoring case, then by address.
+  const devLabel = (d) => d.alias || d.name || d.addr;
+  const list = s.speakers.filter((d) => !d.is_output)
+    .sort((a, b) => devLabel(a).localeCompare(devLabel(b), undefined, { sensitivity: "base" }) || a.addr.localeCompare(b.addr));
   $("speakers").innerHTML = list.length
     ? list.map((d) => `<div class="row"><span class="dot ${d.connected ? "on" : d.paired ? "mid" : ""}"></span>
         ${devLine(d, (d.audio ? "" : '<span class="badge">not audio?</span>') + (d.paired ? '<span class="badge">paired</span>' : ""))}
@@ -317,7 +409,7 @@ function render(s) {
   // Mixer
   if (!dragging) {
     const master = s.mixer.sinks.find((n) => n.is_default);
-    const chan = (n, label) => `<div class="row" style="display:block"><div class="name">${esc(label)}${n.codec ? `<span class="badge">${esc(n.codec)}</span>` : ""}</div>
+    const chan = (n, label, ph) => `<div class="row" style="display:block"><div class="name">${esc(label)}${n.codec ? `<span class="badge">${esc(n.codec)}</span>` : ""}</div>${trackLine(ph)}
       <div class="vol"><input type="range" min="0" max="100" value="${Math.round((n.volume ?? 0) * 100)}" data-vol="${n.id}">
       <span class="pct" id="pct-${n.id}">${Math.round((n.volume ?? 0) * 100)}%</span>
       <button data-act="node/${n.id}/mute">${n.muted ? "🔇 Unmute" : "Mute"}</button></div></div>`;
@@ -325,7 +417,7 @@ function render(s) {
     if (master) html += chan(master, "Master — " + master.desc);
     html += s.mixer.streams.map((n) => {
       const ph = s.phones.find((p) => n.name.includes(macKey(p.addr)));
-      return chan(n, ph ? (ph.alias || ph.name) : n.desc);
+      return chan(n, ph ? (ph.alias || ph.name) : n.desc, ph);
     }).join("");
     if (!s.mixer.streams.length) html += `<div class="empty">No phone is streaming. Set a phone's media output to <b>${esc(pa.alias)}</b> and press play.</div>`;
     if (s.mixer_error) html += `<div class="err">PipeWire: ${esc(s.mixer_error)}</div>`;
@@ -335,10 +427,11 @@ function render(s) {
   // One-line status shown in each card header (handy when the card is collapsed)
   const nConn = s.phones.filter((d) => d.connected).length;
   $("sum-output").textContent = (out ? `${out.alias || out.name || out.addr} · ${out.connected ? "connected" : "not connected"}` : "not set")
-    + (cw > 0 ? ` · car pairing ${cw}s` : "");
+    + (cw > 0 ? ` · car pairing ${cw}s` : "") + (sc > 0 ? ` · scanning ${sc}s` : "");
   $("sum-phones").textContent = `${nConn} connected · ${s.phones.length} paired` + (w > 0 ? ` · pairing ${w}s` : "");
-  $("sum-find").textContent = sc > 0 ? `scanning ${sc}s` : "";
-  $("sum-mixer").textContent = s.mixer.streams.length ? `${s.mixer.streams.length} streaming` : "idle";
+  const nowPlaying = s.phones.filter((p) => p.connected && p.playing && p.playing.status === "playing");
+  $("sum-mixer").textContent = (s.mixer.streams.length ? `${s.mixer.streams.length} streaming` : "idle")
+    + (nowPlaying.length === 1 ? ` · ${trackText(nowPlaying[0])}` : nowPlaying.length > 1 ? ` · ${nowPlaying.length} playing` : "");
 
   if (s.last_error) toast(s.last_error), post_clear_error();
 }
@@ -364,7 +457,7 @@ document.addEventListener("click", (e) => {
   if (b.dataset.confirm && !confirm(b.dataset.confirm)) return;
   const act = b.dataset.act;
   if (/\/(pair|output|connect)$/.test(act)) toast("Working… this can take up to 30 seconds", "info");
-  post("/api/" + act, null, b).catch(() => {});
+  post("/api/" + act, null, b).then((j) => { if (j.sent) toast(j.sent[0].toUpperCase() + j.sent.slice(1), "info"); }).catch(() => {});
 });
 
 for (const form of document.querySelectorAll("form.nameform")) {
@@ -387,6 +480,13 @@ $("carform").addEventListener("submit", (e) => {
   post("/api/car-window", { pin: pin || null }, e.submitter).catch(() => {});
 });
 
+$("contacts-phone").addEventListener("change", (e) => {
+  post("/api/contacts", { phone: e.target.value || null }, e.target).then(() => e.target.blur()).catch(() => {});
+});
+$("calls-phone").addEventListener("change", (e) => {
+  post("/api/calls", { phone: e.target.value || null }, e.target).then(() => e.target.blur()).catch(() => {});
+});
+$("contacts-sync").addEventListener("click", (e) => post("/api/contacts/sync", null, e.target).catch(() => {}));
 $("outcodec").addEventListener("change", (e) => {
   const codec = e.target.value || null;
   e.target.blur();

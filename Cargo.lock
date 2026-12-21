@@ -115,13 +115,17 @@ dependencies = [
 
 [[package]]
 name = "bluetooth-audio-mixer"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "axum",
  "base64",
  "bluer",
+ "dbus",
+ "dbus-crossroads",
+ "dbus-tokio",
  "futures",
+ "libc",
  "serde",
  "serde_json",
  "tokio",

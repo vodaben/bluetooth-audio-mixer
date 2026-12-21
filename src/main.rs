@@ -1,7 +1,7 @@
 //! Bluetooth Audio Mixer — web control for a two-adapter Bluetooth mixer.
 //!
-//! * Phone adapter  (e.g. AX210): phones pair here and stream A2DP in.
-//! * Speaker adapter (e.g. UB500): connects out to one Bluetooth speaker, or is found by a
+//! * Phone adapter: phones pair here and stream A2DP in.
+//! * Speaker adapter: connects out to one Bluetooth speaker, or is found by a
 //!   car stereo, which pairs with it the way it would with a phone.
 //! * PipeWire mixes every phone stream into the speaker.
 //!
@@ -37,8 +37,15 @@ use serde_json::{json, Value};
 use tokio::{process::Command, sync::Mutex, task::JoinHandle};
 use tracing::{error, info, warn};
 
+mod calls;
+mod contacts;
+mod forward;
+mod pbap;
+mod playing;
+
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const A2DP_SINK: Uuid = Uuid::from_u128(0x0000110b_0000_1000_8000_00805f9b34fb);
+const A2DP_SOURCE: Uuid = Uuid::from_u128(0x0000110a_0000_1000_8000_00805f9b34fb);
 const CSRF_HEADER: &str = "x-requested-with";
 
 // ───────────────────────────── config ─────────────────────────────
@@ -107,6 +114,12 @@ struct Persisted {
     phone_adapter: Option<String>,
     #[serde(default)]
     speaker_adapter: Option<String>,
+    /// MAC of the phone whose contacts and call history the car gets. None: the car gets none.
+    #[serde(default)]
+    contacts_phone: Option<String>,
+    /// MAC of the phone whose calls go through the car. None: calls stay on the phones.
+    #[serde(default)]
+    calls_phone: Option<String>,
     /// Codec to use on the output link ("sbc", "aac", ...), chosen in the web UI. None lets
     /// PipeWire pick (usually the best quality the speaker offers).
     #[serde(default)]
@@ -149,6 +162,8 @@ struct Runtime {
     /// Last codec switch attempted on the output (device, codec, when), so a speaker that
     /// refuses a codec isn't asked again every few seconds.
     codec_tried: Option<(Address, String, Instant)>,
+    /// Devices connected without their music link: since when, and when we last asked for it.
+    no_music: HashMap<Address, (Instant, Option<Instant>)>,
 }
 
 fn is_open(until: Option<Instant>) -> bool {
@@ -408,7 +423,12 @@ impl App {
         }
     }
 
-    async fn allow_service(&self, adapter: &str, device: Address) -> ReqResult<()> {
+    async fn allow_service(&self, adapter: &str, device: Address, service: Uuid) -> ReqResult<()> {
+        // The contacts copy is for the car only: phones must not read another phone's contacts.
+        if service == contacts::PBAP_PSE && adapter != self.speaker.name() {
+            warn!("contacts request rejected: {device} on {adapter} is not on the output adapter");
+            return Err(ReqError::Rejected);
+        }
         let trusted = match self.adapter_by_name(adapter).and_then(|a| a.device(device).ok()) {
             Some(d) => d.is_trusted().await.unwrap_or(false),
             None => false,
@@ -489,8 +509,62 @@ impl App {
 
     /// Switch the output link to the codec chosen in the web UI, if the speaker offers it.
     /// `now` skips the retry guard (used right after the choice changes).
+    /// A device can be connected with no music link: when the car's hands-free link comes up
+    /// before WirePlumber has registered its A2DP endpoints (right after boot), or when
+    /// WirePlumber restarts, BlueZ's A2DP link fails or drops and nobody asks again, so the device
+    /// stays connected and silent. Ask for it, after a grace period and not too often.
+    async fn ensure_music_link(&self, adapter: &Adapter, addr: Address, profile: Uuid, what: &str) {
+        if calls::audio_active() {
+            return; // don't disturb the links during a call
+        }
+        let now = Instant::now();
+        {
+            let mut rt = self.rt.lock().await;
+            let (since, tried) = rt.no_music.entry(addr).or_insert((now, None));
+            if !music_link_due(*since, *tried, now) {
+                return;
+            }
+            *tried = Some(now);
+        }
+        let Ok(d) = adapter.device(addr) else { return };
+        info!("{what} {addr} is connected without its music link; connecting it");
+        match tokio::time::timeout(Duration::from_secs(15), d.connect_profile(&profile)).await {
+            Ok(Ok(())) => info!("{what} {addr}: music link up"),
+            Ok(Err(e)) => warn!("{what} {addr}: music link: {e}"),
+            Err(_) => warn!("{what} {addr}: music link: timed out"),
+        }
+    }
+
+    /// Connected phones that offer music but have no PipeWire device: their music link is down.
+    async fn ensure_phone_music(&self) {
+        let all = self.phone.device_addresses().await.unwrap_or_default();
+        let mut phones = Vec::new();
+        for &a in &all {
+            let Ok(d) = self.phone.device(a) else { continue };
+            if d.is_paired().await.unwrap_or(false)
+                && d.is_connected().await.unwrap_or(false)
+                && d.uuids().await.ok().flatten().is_some_and(|u| u.contains(&A2DP_SOURCE))
+            {
+                phones.push(a);
+            }
+        }
+        let mixer = match pw_mixer().await {
+            Ok(m) => m,
+            Err(e) => return warn!("phone music links: {e:#}"),
+        };
+        let missing = missing_music(&phones, &mixer.bt_devices);
+        // Start the grace period afresh next time for phones that have their link or left.
+        self.rt.lock().await.no_music.retain(|a, _| missing.contains(a) || !all.contains(a));
+        for a in missing {
+            self.ensure_music_link(&self.phone, a, A2DP_SOURCE, "phone").await;
+        }
+    }
+
     async fn ensure_output_codec(&self, addr: Address, now: bool) -> Result<()> {
         let Some(want) = self.persisted.lock().await.output_codec.clone() else { return Ok(()) };
+        if calls::audio_active() {
+            return Ok(()); // don't disturb the car's link during a call; applied afterwards
+        }
         let mixer = pw_mixer().await?;
         let Some(card) = mixer.cards.iter().find(|c| c.addr.as_deref() == Some(addr.to_string().as_str())) else {
             return Ok(());
@@ -532,7 +606,28 @@ impl App {
                 dev.disconnect().await?
             }
             "trust" => dev.set_trusted(true).await?,
-            "remove" => self.phone.remove_device(addr).await?,
+            "remove" => {
+                self.phone.remove_device(addr).await?;
+                let mut p = self.persisted.lock().await;
+                let me = Some(addr.to_string());
+                let (contacts, calls) = (p.contacts_phone == me, p.calls_phone == me);
+                if contacts {
+                    p.contacts_phone = None;
+                }
+                if calls {
+                    p.calls_phone = None;
+                }
+                drop(p);
+                if contacts || calls {
+                    self.save().await;
+                }
+                if contacts {
+                    contacts::clear().await;
+                }
+                if calls {
+                    calls::phone_changed(None);
+                }
+            }
             other => return Err(anyhow!("unknown action {other}")),
         }
         Ok(())
@@ -568,6 +663,9 @@ async fn background(app: Arc<App>) {
             }
         }
 
+        contacts::tick(&app, false).await;
+        calls::tick();
+
         // A car stereo that paired during the car window becomes the output.
         if app.car_window_open().await {
             if let Some(car) = app.car_paired().await {
@@ -585,6 +683,11 @@ async fn background(app: Arc<App>) {
                 rt.sweeping_phones = true;
                 tokio::spawn(sweep_phones(app.clone()));
             }
+        }
+
+        // Phones, every 10 s: a connected phone should have its music link.
+        if n.is_multiple_of(2) && !app.window_open().await {
+            app.ensure_phone_music().await;
         }
 
         // Outputs, every 10 s: keep one paired output connected; the first one that connects wins.
@@ -606,8 +709,10 @@ async fn background(app: Arc<App>) {
                         app.free_speaker_adapter(addr).await;
                     }
                     app.reset_backoff().await;
-                    if let Err(e) = ensure_default_sink(addr).await {
-                        warn!("default sink: {e:#}");
+                    match ensure_default_sink(addr).await {
+                        Ok(true) => _ = app.rt.lock().await.no_music.remove(&addr),
+                        Ok(false) => app.ensure_music_link(&app.speaker, addr, A2DP_SINK, "output").await,
+                        Err(e) => warn!("default sink: {e:#}"),
                     }
                     if let Err(e) = app.ensure_output_codec(addr, false).await {
                         warn!("output codec: {e:#}");
@@ -748,7 +853,7 @@ async fn register_agent(session: &Session, app: &Arc<App>) -> Result<AgentHandle
         })),
         authorize_service: Some(Box::new(move |req: AuthorizeService| {
             let app = a3.clone();
-            Box::pin(async move { app.allow_service(&req.adapter, req.device).await })
+            Box::pin(async move { app.allow_service(&req.adapter, req.device, req.service).await })
         })),
         request_pin_code: Some(Box::new(move |req: RequestPinCode| {
             let app = a4.clone();
@@ -779,6 +884,14 @@ struct Mixer {
     streams: Vec<Node>,
     /// Bluetooth devices that play our mix, with the codecs they offer.
     cards: Vec<Card>,
+    /// Addresses (upper case) of every Bluetooth device PipeWire has, phones included. A device
+    /// is there only while its music link is up.
+    bt_devices: Vec<String>,
+}
+
+/// The phones that PipeWire has no device for.
+fn missing_music(phones: &[Address], pw_devices: &[String]) -> Vec<Address> {
+    phones.iter().copied().filter(|a| !pw_devices.contains(&a.to_string())).collect()
 }
 
 /// A Bluetooth output as PipeWire sees it (a "card"), and the A2DP codecs it can switch between.
@@ -855,6 +968,9 @@ async fn pw_mixer() -> Result<Mixer> {
             if props["device.api"] != "bluez5" {
                 continue;
             }
+            if let Some(a) = props["api.bluez5.address"].as_str() {
+                mixer.bt_devices.push(a.to_uppercase());
+            }
             let params = &o["info"]["params"];
             let codecs: Vec<CodecOpt> = params["EnumProfile"]
                 .as_array()
@@ -913,16 +1029,26 @@ async fn pw_mixer() -> Result<Mixer> {
     Ok(mixer)
 }
 
-async fn ensure_default_sink(addr: Address) -> Result<()> {
+/// Make the output's sink the default. Returns false if PipeWire has no sink for it.
+async fn ensure_default_sink(addr: Address) -> Result<bool> {
     let prefix = format!("bluez_output.{}", mac_key(addr));
     let mixer = pw_mixer().await?;
-    if let Some(n) = mixer.sinks.iter().find(|n| n.name.starts_with(&prefix)) {
-        if !n.is_default {
-            run("wpctl", &["set-default", &n.id.to_string()]).await?;
-            info!("default sink -> {} ({})", n.desc, n.id);
-        }
+    let Some(n) = mixer.sinks.iter().find(|n| n.name.starts_with(&prefix)) else { return Ok(false) };
+    if !n.is_default {
+        run("wpctl", &["set-default", &n.id.to_string()]).await?;
+        info!("default sink -> {} ({})", n.desc, n.id);
     }
-    Ok(())
+    Ok(true)
+}
+
+/// How long a connected output may go without a sink before we ask for its music link, and how
+/// long to wait between asks. A sink normally appears within a second or two of connecting.
+const MUSIC_GRACE: Duration = Duration::from_secs(8);
+const MUSIC_RETRY: Duration = Duration::from_secs(30);
+
+fn music_link_due(missing_since: Instant, last_try: Option<Instant>, now: Instant) -> bool {
+    now.duration_since(missing_since) >= MUSIC_GRACE
+        && last_try.is_none_or(|t| now.duration_since(t) >= MUSIC_RETRY)
 }
 
 // ───────────────────────────── phone codecs ─────────────────────────────
@@ -1184,6 +1310,9 @@ struct Dev {
     rssi: Option<i16>,
     audio: bool,
     is_output: bool,
+    /// What the phone is playing, from AVRCP. Phones only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    playing: Option<playing::Track>,
 }
 
 async fn list_devices(adapter: &Adapter, output: Option<Address>) -> Vec<Dev> {
@@ -1202,6 +1331,7 @@ async fn list_devices(adapter: &Adapter, output: Option<Address>) -> Vec<Dev> {
             rssi: d.rssi().await.ok().flatten(),
             audio: (class >> 8) & 0x1f == 0x04 || has_sink,
             is_output: output == Some(a),
+            playing: None,
         });
     }
     v
@@ -1254,7 +1384,16 @@ async fn api_state(State(app): State<Arc<App>>) -> ApiResult {
         None => None,
     };
 
-    let phones: Vec<Dev> = list_devices(&app.phone, None).await.into_iter().filter(|d| d.paired).collect();
+    let mut playing = playing::now_playing(app.phone.name()).await;
+    let phones: Vec<Dev> = list_devices(&app.phone, None)
+        .await
+        .into_iter()
+        .filter(|d| d.paired)
+        .map(|mut d| {
+            d.playing = d.addr.parse().ok().and_then(|a| playing.remove(&a));
+            d
+        })
+        .collect();
     let mut speakers: Vec<Dev> = list_devices(&app.speaker, output)
         .await
         .into_iter()
@@ -1282,7 +1421,10 @@ async fn api_state(State(app): State<Arc<App>>) -> ApiResult {
         "reconnect_in": retry_in,
         "pairing": pairing,
         "phones": phones,
+        "contacts": json!({ "phone": app.persisted.lock().await.contacts_phone, "status": contacts::status() }),
+        "calls": json!({ "phone": app.persisted.lock().await.calls_phone, "relay": calls::status() }),
         "speakers": speakers,
+        "forwarded": forward::status(),
         "mixer": mixer,
         "mixer_error": mixer_error,
         "output_codec": app.persisted.lock().await.output_codec,
@@ -1381,7 +1523,9 @@ async fn api_output_codec(State(app): State<Arc<App>>, Json(b): Json<OutputCodec
     app.persisted.lock().await.output_codec = codec;
     app.save().await;
     if let Some(addr) = app.output().await {
-        if !auto {
+        if calls::audio_active() {
+            // Applied by the keepalive once the call ends.
+        } else if !auto {
             app.ensure_output_codec(addr, true).await?;
         } else {
             // Auto: go back to PipeWire's pick now, rather than keep the last forced codec.
@@ -1410,6 +1554,80 @@ async fn api_speaker(State(app): State<Arc<App>>, Path((addr, action)): Path<(St
     app.speaker_op(parse_addr(&addr)?, &action).await?;
     ok()
 }
+#[derive(Deserialize)]
+struct ContactsBody {
+    /// A paired phone's MAC, or null for none.
+    phone: Option<String>,
+}
+
+/// Choose the phone whose contacts and call history the car gets.
+async fn api_contacts(State(app): State<Arc<App>>, Json(b): Json<ContactsBody>) -> ApiResult {
+    let phone = match b.phone.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => {
+            let a = parse_addr(s)?;
+            let paired = match app.phone.device(a) {
+                Ok(d) => d.is_paired().await.unwrap_or(false),
+                Err(_) => false,
+            };
+            if !paired {
+                return Err(anyhow!("{a} is not a paired phone").into());
+            }
+            Some(a)
+        }
+        None => None,
+    };
+    app.persisted.lock().await.contacts_phone = phone.map(|a| a.to_string());
+    app.save().await;
+    match phone {
+        Some(_) => contacts::tick(&app, true).await,
+        None => contacts::clear().await,
+    }
+    ok()
+}
+
+async fn api_calls(State(app): State<Arc<App>>) -> ApiResult {
+    Ok(Json(json!({ "phone": app.persisted.lock().await.calls_phone, "relay": calls::status() })))
+}
+
+#[derive(Deserialize)]
+struct CallsBody {
+    /// A paired phone's MAC, or null for none.
+    phone: Option<String>,
+}
+
+/// Choose the phone whose calls go through the car.
+async fn api_calls_set(State(app): State<Arc<App>>, Json(b): Json<CallsBody>) -> ApiResult {
+    let phone = match b.phone.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => {
+            let a = parse_addr(s)?;
+            let paired = match app.phone.device(a) {
+                Ok(d) => d.is_paired().await.unwrap_or(false),
+                Err(_) => false,
+            };
+            if !paired {
+                return Err(anyhow!("{a} is not a paired phone").into());
+            }
+            Some(a)
+        }
+        None => None,
+    };
+    app.persisted.lock().await.calls_phone = phone.map(|a| a.to_string());
+    app.save().await;
+    calls::phone_changed(phone);
+    ok()
+}
+
+async fn api_media(State(app): State<Arc<App>>, Path(cmd): Path<String>) -> ApiResult {
+    let sent = forward::press(&app, &cmd).await?;
+    info!("web UI pressed {cmd}: {sent}");
+    Ok(Json(json!({ "ok": true, "sent": sent })))
+}
+
+async fn api_contacts_sync(State(app): State<Arc<App>>) -> ApiResult {
+    contacts::tick(&app, true).await;
+    ok()
+}
+
 async fn api_phone(State(app): State<Arc<App>>, Path((addr, action)): Path<(String, String)>) -> ApiResult {
     app.phone_op(parse_addr(&addr)?, &action).await?;
     ok()
@@ -1486,7 +1704,18 @@ async fn pick_adapter(session: &Session, role: &str, saved: Option<&str>, env: O
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt().with_target(false).with_ansi(false).without_time().init(); // journald adds timestamps
+    // journald adds timestamps. BAM_DEBUG=1 also logs every AT command of the call relay.
+    let debug = std::env::var("BAM_DEBUG").is_ok_and(|v| v == "1");
+    let level = if debug { tracing::Level::DEBUG } else { tracing::Level::INFO };
+    tracing_subscriber::fmt().with_target(false).with_ansi(false).without_time().with_max_level(level).init();
+    // obexd (contacts) is on the session bus. A user service has its address; a system unit
+    // running as the audio user may not.
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
+        let uid = std::fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).unwrap_or(1000);
+        let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{uid}"));
+        // SAFETY: at startup; nothing else reads the environment concurrently.
+        unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={dir}/bus")) };
+    }
     let cfg = Config::from_env()?;
 
     let session = Session::new().await.context("connecting to bluetoothd")?;
@@ -1520,6 +1749,18 @@ async fn main() -> Result<()> {
     let app = Arc::new(App { cfg, session: session.clone(), phone, speaker, persisted: Mutex::new(persisted), rt: Mutex::new(Runtime::default()), started: Instant::now() });
     let _agent = register_agent(&session, &app).await.context("registering pairing agent")?;
     tokio::spawn(background(app.clone()));
+    // Show the car or speaker what the phones are playing.
+    forward::start(app.clone());
+    // The car reads the contacts copy from us. A failure leaves everything else working.
+    if let Err(e) = pbap::start(app.clone()).await {
+        error!("contacts for the car not served: {e:#}");
+    }
+    if std::env::var("BAM_CALL_RELAY").is_ok_and(|v| v == "1" || v == "true") {
+        // A failure here leaves music working and shows in the web UI.
+        if let Err(e) = calls::start(app.clone()).await {
+            error!("call relay not started: {e:#}");
+        }
+    }
 
     let api = Router::new()
         .route("/", get(|| async { Html(INDEX_HTML) }))
@@ -1532,12 +1773,16 @@ async fn main() -> Result<()> {
         .route("/api/scan/stop", post(api_scan_stop))
         .route("/api/name", post(api_name))
         .route("/api/system", get(api_system))
+        .route("/api/calls", get(api_calls).post(api_calls_set))
         .route("/api/adapters", get(api_adapters).post(api_adapters_set))
         .route("/api/output/clear", post(api_output_clear))
         .route("/api/output/codec", post(api_output_codec))
         .route("/api/phone-codecs", post(api_phone_codecs))
         .route("/api/speaker/{addr}/{action}", post(api_speaker))
         .route("/api/phone/{addr}/{action}", post(api_phone))
+        .route("/api/contacts", post(api_contacts))
+        .route("/api/contacts/sync", post(api_contacts_sync))
+        .route("/api/media/{cmd}", post(api_media))
         .route("/api/node/{id}/volume", post(api_volume))
         .route("/api/node/{id}/mute", post(api_mute))
         .route("/api/node/{id}/default", post(api_default))
@@ -1553,6 +1798,29 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phones_without_music() {
+        let a: Address = "B0:5A:44:DA:6F:F0".parse().unwrap();
+        let b: Address = "80:B9:89:64:DE:2A".parse().unwrap();
+        // PipeWire has a device only for phones whose music link is up.
+        let pw = vec!["80:B9:89:64:DE:2A".to_string(), "4C:FC:AA:98:9D:F4".to_string()];
+        assert_eq!(missing_music(&[a, b], &pw), vec![a]);
+        assert_eq!(missing_music(&[b], &pw), Vec::<Address>::new());
+    }
+
+    #[test]
+    fn music_link_retry_timing() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        // A sink that is just slow to appear gets a grace period.
+        assert!(!music_link_due(t0, None, t0));
+        assert!(!music_link_due(t0, None, t0 + s(7)));
+        assert!(music_link_due(t0, None, t0 + s(8)));
+        // After a try, wait before asking again.
+        assert!(!music_link_due(t0, Some(t0 + s(8)), t0 + s(20)));
+        assert!(music_link_due(t0, Some(t0 + s(8)), t0 + s(38)));
+    }
 
     #[test]
     fn codec_from_profile() {
