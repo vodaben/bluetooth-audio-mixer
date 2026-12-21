@@ -8,6 +8,10 @@
 //! With several phones, the title, artist and album each list every phone's value, separated by
 //! " | ": playing phones first, then by phone name, then by address. A phone that sends no artist
 //! shows its name there, and one that sends no album shows its app's name, so the parts line up.
+//!
+//! The car's play, pause, stop and skip buttons go to the phone that is playing (the first in
+//! the same order, if several are), or to the primary phone (the one chosen for calls) when
+//! none is.
 
 use super::*;
 use dbus::{
@@ -125,17 +129,34 @@ fn metadata(f: &Forwarded) -> PropMap {
 
 type Shared = Arc<std::sync::Mutex<Forwarded>>;
 
+/// The player object's data.
+struct Obj {
+    now: Shared,
+    app: Arc<App>,
+}
+
+/// What BlueZ may call for the car's buttons, and whether it may.
+const CAN: &[&str] = &["CanControl", "CanPlay", "CanPause", "CanGoNext", "CanGoPrevious"];
+const COMMANDS: &[&str] = &["Play", "Pause", "PlayPause", "Stop", "Next", "Previous"];
+
 /// Answer BlueZ's calls to the player object on `conn`.
-fn serve(conn: &SyncConnection, now: Shared) {
+fn serve(conn: &SyncConnection, now: Shared, app: Arc<App>) {
     let mut cr = Crossroads::new();
-    let iface = cr.register(IF_MPRIS, |b: &mut IfaceBuilder<Shared>| {
-        b.property("PlaybackStatus").get(|_, s| Ok(s.lock().unwrap().status.clone()));
-        b.property("Metadata").get(|_, s| Ok(metadata(&s.lock().unwrap())));
+    let iface = cr.register(IF_MPRIS, |b: &mut IfaceBuilder<Obj>| {
+        b.property("PlaybackStatus").get(|_, o| Ok(o.now.lock().unwrap().status.clone()));
+        b.property("Metadata").get(|_, o| Ok(metadata(&o.now.lock().unwrap())));
         b.property("Position").get(|_, _| Ok(0i64));
-        // The car's play, pause and skip buttons aren't passed on to the phones.
-        b.property("CanControl").get(|_, _| Ok(false));
+        for can in CAN {
+            b.property(*can).get(|_, _| Ok(true));
+        }
+        for cmd in COMMANDS {
+            b.method(*cmd, (), (), move |_, o: &mut Obj, _: ()| {
+                tokio::spawn(control(o.app.clone(), cmd));
+                Ok(())
+            });
+        }
     });
-    cr.insert(PLAYER_PATH, &[iface], now);
+    cr.insert(PLAYER_PATH, &[iface], Obj { now, app });
     conn.start_receive(
         MatchRule::new_method_call(),
         Box::new(move |msg, conn| {
@@ -149,7 +170,9 @@ async fn register(conn: &Arc<SyncConnection>, hci: &str, f: &Forwarded) -> Resul
     let mut props = PropMap::new();
     props.insert("PlaybackStatus".into(), var(f.status.clone()));
     props.insert("Metadata".into(), var(metadata(f)));
-    props.insert("CanControl".into(), var(false));
+    for can in CAN {
+        props.insert((*can).into(), var(true));
+    }
     let media = Proxy::new("org.bluez", format!("/org/bluez/{hci}"), Duration::from_secs(5), conn.clone());
     let reply: Result<(), _> = media.method_call("org.bluez.Media1", "RegisterPlayer", (DPath::from(PLAYER_PATH), props)).await;
     reply.context("registering the player with BlueZ")
@@ -213,10 +236,10 @@ pub fn start(app: Arc<App>) {
     });
 }
 
-async fn tick(app: &App, now: &Shared, link: &mut Link, f: &Forwarded) -> Result<()> {
+async fn tick(app: &Arc<App>, now: &Shared, link: &mut Link, f: &Forwarded) -> Result<()> {
     let conn = playing::system_bus().await?;
     if !link.conn.as_ref().is_some_and(|c| Arc::ptr_eq(c, &conn)) {
-        serve(&conn, now.clone());
+        serve(&conn, now.clone(), app.clone());
         *link = Link { conn: Some(conn.clone()), bluez: None };
     }
     let old = std::mem::replace(&mut *now.lock().unwrap(), f.clone());
@@ -228,6 +251,61 @@ async fn tick(app: &App, now: &Shared, link: &mut Link, f: &Forwarded) -> Result
     } else {
         announce(&conn, &old, f);
     }
+    Ok(())
+}
+
+/// Which phone player gets the car's buttons: the playing one (first by phone name, then
+/// address, if several are), else the primary phone's (playing, then paused, then any).
+fn target<'a>(players: &'a [playing::Player], names: &HashMap<Address, String>, primary: Option<Address>) -> Option<&'a playing::Player> {
+    let name = |p: &playing::Player| names.get(&p.addr).cloned().unwrap_or_default();
+    let playing = players.iter().filter(|p| rank(&p.status) == 0).min_by(|a, b| {
+        let (na, nb) = (name(a), name(b));
+        na.to_lowercase().cmp(&nb.to_lowercase()).then_with(|| na.cmp(&nb)).then_with(|| a.addr.to_string().cmp(&b.addr.to_string()))
+    });
+    playing.or_else(|| players.iter().filter(|p| Some(p.addr) == primary).min_by_key(|p| rank(&p.status)))
+}
+
+/// The BlueZ `MediaPlayer1` method for a car button, given the target's status.
+fn phone_command(cmd: &str, status: &str) -> &'static str {
+    match cmd {
+        "Play" => "Play",
+        "Pause" => "Pause",
+        "PlayPause" if rank(status) == 0 => "Pause",
+        "PlayPause" => "Play",
+        "Stop" => "Stop",
+        "Next" => "Next",
+        _ => "Previous",
+    }
+}
+
+/// Pass a car button on to a phone.
+async fn control(app: Arc<App>, cmd: &'static str) {
+    if let Err(e) = control_inner(&app, cmd).await {
+        warn!("car pressed {cmd}: {e:#}");
+    }
+}
+
+async fn control_inner(app: &App, cmd: &str) -> Result<()> {
+    let players = playing::players_of(app.phone.name()).await?;
+    let names: HashMap<Address, String> = list_devices(&app.phone, None)
+        .await
+        .into_iter()
+        .filter_map(|d| Some((d.addr.parse().ok()?, if d.alias.is_empty() { d.name.unwrap_or(d.addr) } else { d.alias })))
+        .collect();
+    let primary = app.persisted.lock().await.calls_phone.as_deref().and_then(|s| s.parse().ok());
+    let Some(p) = target(&players, &names, primary) else {
+        return Err(anyhow!(if primary.is_some() {
+            "no phone is playing, and the primary phone isn't connected"
+        } else {
+            "no phone is playing, and no primary phone is chosen"
+        }));
+    };
+    let method = phone_command(cmd, &p.status);
+    let conn = playing::system_bus().await?;
+    let player = Proxy::new("org.bluez", p.path.clone(), Duration::from_secs(5), conn);
+    let reply: Result<(), _> = player.method_call("org.bluez.MediaPlayer1", method, ()).await;
+    reply.with_context(|| format!("sending {method} to {}", p.addr))?;
+    info!("car pressed {cmd}: sent {method} to {}", names.get(&p.addr).map_or(p.addr.to_string(), Clone::clone));
     Ok(())
 }
 
@@ -247,6 +325,34 @@ mod tests {
                 app: Some("Music".into()),
             },
         }
+    }
+
+    fn player(addr: &str, n: u8, status: &str) -> playing::Player {
+        playing::Player { addr: addr.parse().unwrap(), path: format!("/p{n}"), status: status.into() }
+    }
+
+    #[test]
+    fn buttons_go_to_the_playing_phone_else_the_primary() {
+        let (a, b, c) = ("11:11:11:11:11:11", "22:22:22:22:22:22", "33:33:33:33:33:33");
+        let names: HashMap<Address, String> =
+            [(a, "zed"), (b, "Amy"), (c, "bob")].iter().map(|(k, v)| (k.parse().unwrap(), v.to_string())).collect();
+        let primary = Some(c.parse().unwrap());
+        // Several playing: first by name.
+        let ps = [player(a, 1, "playing"), player(b, 2, "playing"), player(c, 3, "paused")];
+        assert_eq!(target(&ps, &names, primary).unwrap().path, "/p2");
+        // None playing: the primary phone, its paused player before its stopped one.
+        let ps = [player(a, 1, "paused"), player(c, 3, "stopped"), player(c, 4, "paused")];
+        assert_eq!(target(&ps, &names, primary).unwrap().path, "/p4");
+        // None playing and no primary (or it isn't connected): nobody.
+        assert_eq!(target(&ps, &names, None), None);
+        assert_eq!(target(&ps[..1], &names, primary), None);
+    }
+
+    #[test]
+    fn play_pause_toggles() {
+        assert_eq!(phone_command("PlayPause", "playing"), "Pause");
+        assert_eq!(phone_command("PlayPause", "paused"), "Play");
+        assert_eq!(phone_command("Next", "playing"), "Next");
     }
 
     #[test]

@@ -23,7 +23,7 @@ phone ──HFP──► phone adapter          car adapter ──HFP──► c
 
 **Voice.** Both voice links use the same codec, so the voice is copied packet for packet, with no decoding, resampling or PipeWire in the path: wideband **mSBC** when the phone and the car both offer it, otherwise **CVSD** (narrowband). The relay offers the phone only the codecs the car takes. The queue between the links holds at most 30 ms and is trimmed when it grows, so the two links' clocks can't build up delay.
 
-**Only one phone, and only with the car.** In **Phones**, **Calls through the car** chooses one phone. That phone gets the hands-free link only while the car's hands-free link is up. With the car away, the phone sees no hands-free unit, and its calls stay on the handset. Other phones' calls stay on the handset, and they keep playing music. Their hands-free link is accepted but held, not relayed, because Android reports a refused link as "problem connecting". The mixer never takes a held phone's call voice: when a call starts, or the phone opens a voice link, the mixer lets go of the link, and turns the phone away for 90 seconds so it doesn't reconnect mid-call (`src/calls/held.rs`).
+**Only one phone, and only with the car.** In **Phones**, **Primary phone** chooses one phone. That phone gets the hands-free link only while the car's hands-free link is up. With the car away, the phone sees no hands-free unit, and its calls stay on the handset. Other phones' calls stay on the handset, and they keep playing music. Their hands-free link is accepted but held, not relayed, because Android reports a refused link as "problem connecting". The mixer never takes a held phone's call voice: when a call starts, or the phone opens a voice link, the mixer lets go of the link, and turns the phone away for 90 seconds so it doesn't reconnect mid-call (`src/calls/held.rs`).
 
 **Ringing.** The car plays its own ring tone. If the phone sends its ring tone over the voice link (in-band ringing, as iPhones do), the relay holds that link open but doesn't pass it on. The voice reaches the car once the call is answered, or while an outgoing call is ringing.
 
@@ -51,7 +51,7 @@ phone ──HFP──► phone adapter          car adapter ──HFP──► c
    ```
 
    It installs `bluez-obexd` if the host has passwordless sudo. `obexd` only runs while the service user has an active login on a seat. On a desktop someone logged in gives it one. On a **headless host**, where only linger keeps the user's services running, it exits as soon as it starts (`No transport driver registered` in `journalctl --user -u obex`), and the car gets no contacts. There, log the user in on the console with `sudo bash setup-host.sh <user> --autologin`. Anyone at the machine's screen and keyboard then gets that user's shell.
-3. In **Phones**, choose the phone under **Calls through the car**.
+3. In **Phones**, choose the phone under **Primary phone**.
 4. **Pair the car and the phone again** if they were paired while PipeWire offered hands-free, or before calls were turned on. Each keeps the list of profiles it saw when it paired.
 5. On the phone, allow calls on the mixer: **Phone calls** on Android, and on iPhone **Settings › Bluetooth › (mixer) › Device Type: Car Stereo**.
 

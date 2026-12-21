@@ -65,6 +65,32 @@ async fn players(hci: &str) -> Result<Vec<(Address, Track)>> {
         .collect())
 }
 
+/// A phone's player, for passing the car's buttons on to it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Player {
+    pub addr: Address,
+    pub path: String,
+    pub status: String,
+}
+
+/// Every player of the phones on adapter `hci`, with or without a track.
+pub async fn players_of(hci: &str) -> Result<Vec<Player>> {
+    let conn = system_bus().await?;
+    let root = Proxy::new("org.bluez", "/", Duration::from_secs(2), conn);
+    let objects = root.get_managed_objects().await.context("listing BlueZ objects")?;
+    Ok(objects
+        .iter()
+        .filter_map(|(path, ifaces)| {
+            let props = ifaces.get(IF_PLAYER)?;
+            Some(Player {
+                addr: device_addr(&string(&*props.get("Device")?.0)?, hci)?,
+                path: path.to_string(),
+                status: props.get("Status").and_then(|v| string(&*v.0)).unwrap_or_else(|| "stopped".into()),
+            })
+        })
+        .collect())
+}
+
 /// The address of a device object, if it is under adapter `hci`.
 fn device_addr(path: &str, hci: &str) -> Option<Address> {
     let dev = path.strip_prefix("/org/bluez/")?.strip_prefix(hci)?.strip_prefix("/dev_")?;
