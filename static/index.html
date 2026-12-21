@@ -322,10 +322,20 @@ function render(s) {
 
   // Phones
   const streaming = new Set(s.mixer.streams.map((n) => n.name));
-  $("phones").innerHTML = s.phones.length
-    ? s.phones.map((d) => {
-        const live = [...streaming].some((n) => n.includes(macKey(d.addr)));
-        const status = d.connected ? (live ? "🎵 streaming" : "connected, idle") : "not connected";
+  const isLive = (d) => [...streaming].some((n) => n.includes(macKey(d.addr)));
+  // In a call: only the phone whose calls go through the car is known to be.
+  const rp = s.calls && s.calls.relay && s.calls.relay.phone;
+  const calling = rp && (rp.call || rp.callsetup > 0) ? rp.address : null;
+  // Calling, playing, streaming, connected, others; by name within each.
+  const phoneRank = (d) => !d.connected ? 4 : d.addr === calling ? 0
+    : d.playing && ["playing", "forward-seek", "reverse-seek"].includes(d.playing.status) ? 1 : isLive(d) ? 2 : 3;
+  const phoneLabel = (d) => d.alias || d.name || d.addr;
+  const phonesSorted = s.phones.slice().sort((a, b) => phoneRank(a) - phoneRank(b)
+    || phoneLabel(a).localeCompare(phoneLabel(b), undefined, { sensitivity: "base" }) || a.addr.localeCompare(b.addr));
+  $("phones").innerHTML = phonesSorted.length
+    ? phonesSorted.map((d) => {
+        const live = isLive(d);
+        const status = !d.connected ? "not connected" : d.addr === calling ? "📞 in a call" : live ? "🎵 streaming" : "connected, idle";
         return `<div class="row"><span class="dot ${d.connected ? (live ? "on" : "mid") : ""}"></span>
           <div class="grow"><div class="name">${esc(d.alias || d.name || d.addr)}${d.trusted ? "" : '<span class="badge">untrusted</span>'}</div>
           ${d.connected ? trackLine(d) : ""}<div class="meta">${esc(d.addr)} · ${esc(status)}</div></div>
