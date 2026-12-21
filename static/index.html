@@ -392,7 +392,10 @@ function render(s) {
   $("scanbar").innerHTML = sc > 0
     ? `<button data-act="scan/stop">Stop scan</button><span>Scanning… <span class="count">${sc}s</span></span>`
     : `<button class="primary" data-act="scan">Scan for speakers</button>`;
-  const list = s.speakers.filter((d) => !d.is_output);
+  // By name, A–Z ignoring case, then by address.
+  const devLabel = (d) => d.alias || d.name || d.addr;
+  const list = s.speakers.filter((d) => !d.is_output)
+    .sort((a, b) => devLabel(a).localeCompare(devLabel(b), undefined, { sensitivity: "base" }) || a.addr.localeCompare(b.addr));
   $("speakers").innerHTML = list.length
     ? list.map((d) => `<div class="row"><span class="dot ${d.connected ? "on" : d.paired ? "mid" : ""}"></span>
         ${devLine(d, (d.audio ? "" : '<span class="badge">not audio?</span>') + (d.paired ? '<span class="badge">paired</span>' : ""))}
