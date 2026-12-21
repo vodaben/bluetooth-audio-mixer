@@ -70,6 +70,8 @@
            border-radius: 8px; background: var(--card); color: var(--text); }
   .pick { display: grid; grid-template-columns: max-content 1fr; gap: 8px 12px; align-items: center; margin: 4px 0 10px; }
   .err { color: var(--bad); font-size: 12.5px; margin-top: 6px; }
+  .track { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .track .meta { margin-left: 2px; }
 </style>
 </head>
 <body>
@@ -219,6 +221,18 @@ function devLine(d, extra = "") {
   return `<div class="grow"><div class="name">${esc(label)}${extra}</div><div class="meta">${esc(bits.join(" · "))}</div></div>`;
 }
 
+// What a phone is playing (AVRCP): "▶ Title — Artist", or "" if it sends nothing.
+function trackText(p) {
+  const t = p && p.playing;
+  if (!t) return "";
+  return (t.status === "playing" ? "▶ " : "⏸ ") + [t.title, t.artist].filter(Boolean).join(" — ");
+}
+function trackLine(p) {
+  const t = p && p.playing;
+  if (!t) return "";
+  const extra = [t.album, t.app].filter(Boolean).join(" · ");
+  return `<div class="track" title="${esc([t.title, t.artist, t.album, t.app].filter(Boolean).join("\n"))}">${esc(trackText(p))}${extra ? `<span class="meta"> · ${esc(extra)}</span>` : ""}</div>`;
+}
 function render(s) {
   const pa = s.phone_adapter, sa = s.speaker_adapter;
   $("chips").innerHTML =
@@ -302,7 +316,7 @@ function render(s) {
         const status = d.connected ? (live ? "🎵 streaming" : "connected, idle") : "not connected";
         return `<div class="row"><span class="dot ${d.connected ? (live ? "on" : "mid") : ""}"></span>
           <div class="grow"><div class="name">${esc(d.alias || d.name || d.addr)}${d.trusted ? "" : '<span class="badge">untrusted</span>'}</div>
-          <div class="meta">${esc(d.addr)} · ${esc(status)}</div></div>
+          ${d.connected ? trackLine(d) : ""}<div class="meta">${esc(d.addr)} · ${esc(status)}</div></div>
           <div class="btns">${d.trusted ? "" : `<button data-act="phone/${d.addr}/trust">Trust</button>`}
           ${d.connected ? `<button data-act="phone/${d.addr}/disconnect">Disconnect</button>` : ""}
           <button class="danger" data-act="phone/${d.addr}/remove" data-confirm="Remove this phone?">Remove</button></div></div>`;
@@ -372,7 +386,7 @@ function render(s) {
   // Mixer
   if (!dragging) {
     const master = s.mixer.sinks.find((n) => n.is_default);
-    const chan = (n, label) => `<div class="row" style="display:block"><div class="name">${esc(label)}${n.codec ? `<span class="badge">${esc(n.codec)}</span>` : ""}</div>
+    const chan = (n, label, ph) => `<div class="row" style="display:block"><div class="name">${esc(label)}${n.codec ? `<span class="badge">${esc(n.codec)}</span>` : ""}</div>${trackLine(ph)}
       <div class="vol"><input type="range" min="0" max="100" value="${Math.round((n.volume ?? 0) * 100)}" data-vol="${n.id}">
       <span class="pct" id="pct-${n.id}">${Math.round((n.volume ?? 0) * 100)}%</span>
       <button data-act="node/${n.id}/mute">${n.muted ? "🔇 Unmute" : "Mute"}</button></div></div>`;
@@ -380,7 +394,7 @@ function render(s) {
     if (master) html += chan(master, "Master — " + master.desc);
     html += s.mixer.streams.map((n) => {
       const ph = s.phones.find((p) => n.name.includes(macKey(p.addr)));
-      return chan(n, ph ? (ph.alias || ph.name) : n.desc);
+      return chan(n, ph ? (ph.alias || ph.name) : n.desc, ph);
     }).join("");
     if (!s.mixer.streams.length) html += `<div class="empty">No phone is streaming. Set a phone's media output to <b>${esc(pa.alias)}</b> and press play.</div>`;
     if (s.mixer_error) html += `<div class="err">PipeWire: ${esc(s.mixer_error)}</div>`;
@@ -393,7 +407,9 @@ function render(s) {
     + (cw > 0 ? ` · car pairing ${cw}s` : "");
   $("sum-phones").textContent = `${nConn} connected · ${s.phones.length} paired` + (w > 0 ? ` · pairing ${w}s` : "");
   $("sum-find").textContent = sc > 0 ? `scanning ${sc}s` : "";
-  $("sum-mixer").textContent = s.mixer.streams.length ? `${s.mixer.streams.length} streaming` : "idle";
+  const nowPlaying = s.phones.filter((p) => p.connected && p.playing && p.playing.status === "playing");
+  $("sum-mixer").textContent = (s.mixer.streams.length ? `${s.mixer.streams.length} streaming` : "idle")
+    + (nowPlaying.length === 1 ? ` · ${trackText(nowPlaying[0])}` : nowPlaying.length > 1 ? ` · ${nowPlaying.length} playing` : "");
 
   if (s.last_error) toast(s.last_error), post_clear_error();
 }

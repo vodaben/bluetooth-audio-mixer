@@ -40,6 +40,7 @@ use tracing::{error, info, warn};
 mod calls;
 mod contacts;
 mod pbap;
+mod playing;
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const A2DP_SINK: Uuid = Uuid::from_u128(0x0000110b_0000_1000_8000_00805f9b34fb);
@@ -1308,6 +1309,9 @@ struct Dev {
     rssi: Option<i16>,
     audio: bool,
     is_output: bool,
+    /// What the phone is playing, from AVRCP. Phones only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    playing: Option<playing::Track>,
 }
 
 async fn list_devices(adapter: &Adapter, output: Option<Address>) -> Vec<Dev> {
@@ -1326,6 +1330,7 @@ async fn list_devices(adapter: &Adapter, output: Option<Address>) -> Vec<Dev> {
             rssi: d.rssi().await.ok().flatten(),
             audio: (class >> 8) & 0x1f == 0x04 || has_sink,
             is_output: output == Some(a),
+            playing: None,
         });
     }
     v
@@ -1378,7 +1383,16 @@ async fn api_state(State(app): State<Arc<App>>) -> ApiResult {
         None => None,
     };
 
-    let phones: Vec<Dev> = list_devices(&app.phone, None).await.into_iter().filter(|d| d.paired).collect();
+    let mut playing = playing::now_playing(app.phone.name()).await;
+    let phones: Vec<Dev> = list_devices(&app.phone, None)
+        .await
+        .into_iter()
+        .filter(|d| d.paired)
+        .map(|mut d| {
+            d.playing = d.addr.parse().ok().and_then(|a| playing.remove(&a));
+            d
+        })
+        .collect();
     let mut speakers: Vec<Dev> = list_devices(&app.speaker, output)
         .await
         .into_iter()
