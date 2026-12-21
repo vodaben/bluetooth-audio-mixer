@@ -4,11 +4,7 @@ Lets several phones play into one Bluetooth speaker or car stereo at the same ti
 
 Most Bluetooth speakers accept audio from only one source at a time. Bluetooth Audio Mixer runs on a small Linux machine with two Bluetooth adapters. Phones pair with the first adapter as if it were a speaker. PipeWire mixes their streams, and the second adapter sends the mix to your real speaker or car stereo. A web UI handles pairing, choosing the speaker, volume and settings.
 
-```
-Phone A ─┐  adapter 1 (phone side,               adapter 2 (speaker side)
-Phone B ─┼─► shows up as a speaker) ─► PipeWire mix ─────────────────► Bluetooth speaker
-Phone C ─┘
-```
+![Phones stream music to adapter 1, PipeWire mixes it, and adapter 2 sends the mix to a speaker or car stereo. Track info goes to the car, the car's media buttons come back to a phone, and calls can go through the car for the primary phone.](docs/overview.svg)
 
 It is a single Rust binary with the web page built in. It talks to BlueZ over D-Bus and to PipeWire through `wpctl` and `pw-dump`.
 

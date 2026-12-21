@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" font-family="-apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img" aria-labelledby="title desc">
+  <title id="title">How Bluetooth Audio Mixer works</title>
+  <desc id="desc">Several phones stream music to adapter 1, which shows up as a speaker. PipeWire mixes the streams, and adapter 2 sends the mix to a Bluetooth speaker or car stereo. Track info goes to the car, the car's media buttons come back to a phone, and calls can go through the car for the primary phone.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#475569"/>
+    </marker>
+  </defs>
+
+  <rect x="0.5" y="0.5" width="959" height="399" rx="16" fill="#ffffff" stroke="#e2e8f0"/>
+
+  <!-- Phones -->
+  <g font-size="15" font-weight="600" fill="#0f172a" text-anchor="middle">
+    <rect x="30" y="70" width="130" height="50" rx="10" fill="#e0f2fe" stroke="#0284c7"/>
+    <text x="95" y="100">Phone A</text>
+    <rect x="30" y="150" width="130" height="50" rx="10" fill="#e0f2fe" stroke="#0284c7"/>
+    <text x="95" y="180">Phone B</text>
+    <rect x="30" y="230" width="130" height="50" rx="10" fill="#e0f2fe" stroke="#0284c7"/>
+    <text x="95" y="260">Phone C</text>
+  </g>
+
+  <!-- The mixer host -->
+  <rect x="220" y="40" width="520" height="210" rx="14" fill="#f8fafc" stroke="#94a3b8" stroke-dasharray="6 4"/>
+  <text x="480" y="68" font-size="14" font-weight="600" fill="#334155" text-anchor="middle">Linux machine running Bluetooth Audio Mixer</text>
+  <text x="480" y="238" font-size="12" fill="#64748b" text-anchor="middle">Web UI for pairing, the output, volume and settings</text>
+
+  <g text-anchor="middle">
+    <rect x="245" y="125" width="140" height="90" rx="10" fill="#ecfdf5" stroke="#059669"/>
+    <text x="315" y="157" font-size="15" font-weight="600" fill="#0f172a">Adapter 1</text>
+    <text x="315" y="177" font-size="12" fill="#475569">phone side</text>
+    <text x="315" y="194" font-size="12" fill="#475569">shows up as a speaker</text>
+
+    <rect x="410" y="125" width="140" height="90" rx="10" fill="#fef3c7" stroke="#d97706"/>
+    <text x="480" y="165" font-size="15" font-weight="600" fill="#0f172a">PipeWire</text>
+    <text x="480" y="185" font-size="12" fill="#475569">mixes every phone</text>
+
+    <rect x="575" y="125" width="140" height="90" rx="10" fill="#ecfdf5" stroke="#059669"/>
+    <text x="645" y="165" font-size="15" font-weight="600" fill="#0f172a">Adapter 2</text>
+    <text x="645" y="185" font-size="12" fill="#475569">output side</text>
+  </g>
+
+  <!-- Output -->
+  <g text-anchor="middle">
+    <rect x="790" y="120" width="150" height="100" rx="12" fill="#fce7f3" stroke="#db2777"/>
+    <text x="865" y="163" font-size="15" font-weight="600" fill="#0f172a">Speaker or</text>
+    <text x="865" y="183" font-size="15" font-weight="600" fill="#0f172a">car stereo</text>
+  </g>
+
+  <!-- Music path -->
+  <g stroke="#475569" stroke-width="2" fill="none" marker-end="url(#arrow)">
+    <path d="M160,95 C200,95 205,165 243,170"/>
+    <path d="M160,175 L243,175"/>
+    <path d="M160,255 C200,255 205,185 243,180"/>
+    <path d="M385,170 L408,170"/>
+    <path d="M550,170 L573,170"/>
+    <path d="M715,170 L788,170"/>
+  </g>
+  <text x="168" y="84" font-size="12" fill="#64748b">music</text>
+  <text x="752" y="160" font-size="12" fill="#64748b" text-anchor="middle">the mix</text>
+
+  <!-- Between the phones and the car -->
+  <g stroke="#94a3b8" stroke-width="1.5">
+    <line x1="95" y1="280" x2="95" y2="360"/>
+    <line x1="865" y1="220" x2="865" y2="360"/>
+  </g>
+  <g stroke-width="2" fill="none">
+    <line x1="97" y1="298" x2="861" y2="298" stroke="#0284c7" marker-end="url(#arrow)"/>
+    <line x1="99" y1="328" x2="863" y2="328" stroke="#db2777" marker-start="url(#arrow)"/>
+    <line x1="99" y1="358" x2="861" y2="358" stroke="#059669" stroke-dasharray="7 5" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  </g>
+  <g font-size="13" fill="#0f172a" text-anchor="middle">
+    <rect x="300" y="285" width="360" height="22" rx="4" fill="#ffffff"/>
+    <text x="480" y="302">Track info on the car's display: title, artist, album</text>
+    <rect x="300" y="315" width="360" height="22" rx="4" fill="#ffffff"/>
+    <text x="480" y="332">The car's play, pause and skip buttons</text>
+    <rect x="270" y="345" width="420" height="22" rx="4" fill="#ffffff"/>
+    <text x="480" y="362">Calls through the car, for the primary phone (optional)</text>
+  </g>
+</svg>
