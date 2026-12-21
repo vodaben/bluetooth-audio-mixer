@@ -263,6 +263,9 @@ function render(s) {
            ["Title", fw.now.title], ["Artist", fw.now.artist], ["Album", fw.now.album]]
         : [["Status", "Nothing playing"]])
       + (fw.error ? `<div class="err">Not sent to the output: ${esc(fw.error)}</div>` : "")
+      + `<div class="bar" style="margin-top: 4px"><span class="meta" title="Sends what the car's buttons send: to the playing phone, or to the primary phone when none is playing">Test the car's buttons</span>
+         <div class="btns">${[["Previous", "⏮"], ["Play", "▶"], ["Pause", "⏸"], ["Stop", "⏹"], ["Next", "⏭"]]
+           .map(([c, i]) => `<button data-act="media/${c}" title="${c}">${i}</button>`).join("")}</div></div>`
     : "";
 
   // Output codec: Auto, or one the speaker offers
@@ -459,7 +462,7 @@ document.addEventListener("click", (e) => {
   if (b.dataset.confirm && !confirm(b.dataset.confirm)) return;
   const act = b.dataset.act;
   if (/\/(pair|output|connect)$/.test(act)) toast("Working… this can take up to 30 seconds", "info");
-  post("/api/" + act, null, b).catch(() => {});
+  post("/api/" + act, null, b).then((j) => { if (j.sent) toast(j.sent[0].toUpperCase() + j.sent.slice(1), "info"); }).catch(() => {});
 });
 
 for (const form of document.querySelectorAll("form.nameform")) {

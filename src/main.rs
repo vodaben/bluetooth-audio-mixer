@@ -1617,6 +1617,12 @@ async fn api_calls_set(State(app): State<Arc<App>>, Json(b): Json<CallsBody>) ->
     ok()
 }
 
+async fn api_media(State(app): State<Arc<App>>, Path(cmd): Path<String>) -> ApiResult {
+    let sent = forward::press(&app, &cmd).await?;
+    info!("web UI pressed {cmd}: {sent}");
+    Ok(Json(json!({ "ok": true, "sent": sent })))
+}
+
 async fn api_contacts_sync(State(app): State<Arc<App>>) -> ApiResult {
     contacts::tick(&app, true).await;
     ok()
@@ -1776,6 +1782,7 @@ async fn main() -> Result<()> {
         .route("/api/phone/{addr}/{action}", post(api_phone))
         .route("/api/contacts", post(api_contacts))
         .route("/api/contacts/sync", post(api_contacts_sync))
+        .route("/api/media/{cmd}", post(api_media))
         .route("/api/node/{id}/volume", post(api_volume))
         .route("/api/node/{id}/mute", post(api_mute))
         .route("/api/node/{id}/default", post(api_default))

@@ -280,12 +280,18 @@ fn phone_command(cmd: &str, status: &str) -> &'static str {
 
 /// Pass a car button on to a phone.
 async fn control(app: Arc<App>, cmd: &'static str) {
-    if let Err(e) = control_inner(&app, cmd).await {
-        warn!("car pressed {cmd}: {e:#}");
+    match press(&app, cmd).await {
+        Ok(sent) => info!("car pressed {cmd}: {sent}"),
+        Err(e) => warn!("car pressed {cmd}: {e:#}"),
     }
 }
 
-async fn control_inner(app: &App, cmd: &str) -> Result<()> {
+/// Press one of the car's buttons, as the car would: "Play", "Pause", "PlayPause", "Stop", "Next"
+/// or "Previous". Says what was sent to which phone.
+pub async fn press(app: &App, cmd: &str) -> Result<String> {
+    if !COMMANDS.contains(&cmd) {
+        return Err(anyhow!("unknown button {cmd}"));
+    }
     let players = playing::players_of(app.phone.name()).await?;
     let names: HashMap<Address, String> = list_devices(&app.phone, None)
         .await
@@ -304,9 +310,9 @@ async fn control_inner(app: &App, cmd: &str) -> Result<()> {
     let conn = playing::system_bus().await?;
     let player = Proxy::new("org.bluez", p.path.clone(), Duration::from_secs(5), conn);
     let reply: Result<(), _> = player.method_call("org.bluez.MediaPlayer1", method, ()).await;
-    reply.with_context(|| format!("sending {method} to {}", p.addr))?;
-    info!("car pressed {cmd}: sent {method} to {}", names.get(&p.addr).map_or(p.addr.to_string(), Clone::clone));
-    Ok(())
+    let name = names.get(&p.addr).cloned().unwrap_or_else(|| p.addr.to_string());
+    reply.with_context(|| format!("sending {method} to {name}"))?;
+    Ok(format!("sent {method} to {name}"))
 }
 
 #[cfg(test)]
