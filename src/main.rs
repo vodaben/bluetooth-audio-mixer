@@ -198,8 +198,15 @@ fn load_state(path: &std::path::Path) -> Persisted {
     match serde_json::from_slice(&bytes) {
         Ok(p) => p,
         Err(e) => {
-            let mut bad = path.as_os_str().to_owned();
-            bad.push(".bad");
+            // state.json.bad, or .bad.1, .bad.2 ... so an earlier damaged copy isn't replaced.
+            let bad = (0..)
+                .map(|n| {
+                    let mut b = path.as_os_str().to_owned();
+                    b.push(if n == 0 { ".bad".to_string() } else { format!(".bad.{n}") });
+                    PathBuf::from(b)
+                })
+                .find(|b| !b.exists())
+                .expect("an unused name");
             match std::fs::rename(path, &bad) {
                 Ok(()) => warn!("the saved settings {path:?} are damaged ({e}); starting with the defaults, the old file is kept as {bad:?}"),
                 Err(re) => warn!("the saved settings {path:?} are damaged ({e}); starting with the defaults (could not keep a copy: {re})"),
@@ -1879,6 +1886,12 @@ mod tests {
         std::fs::write(&path, b"{\"output\":\"AA:BB:CC:DD:EE:FF\"}").unwrap();
         assert_eq!(load_state(&path).output.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
         assert!(load_state(&path.with_file_name("missing.json")).output.is_none());
+
+        // A second damaged file is kept beside the first, not over it.
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(load_state(&path).output.is_none());
+        assert_eq!(std::fs::read(path.with_extension("json.bad")).unwrap(), b"{\"output\":\"AA:BB");
+        assert_eq!(std::fs::read(path.with_extension("json.bad.1")).unwrap(), b"not json");
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 
