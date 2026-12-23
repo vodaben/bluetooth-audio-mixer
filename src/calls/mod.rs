@@ -52,8 +52,9 @@ static RELAY: OnceLock<Arc<Relay>> = OnceLock::new();
 struct Relay {
     app: Arc<App>,
     st: StdMutex<State>,
-    /// One command to the phone at a time.
-    phone_cmd: tokio::sync::Mutex<()>,
+    /// One command to the phone at a time. Holds the answer still owed to a command that
+    /// timed out, so its late result isn't taken for the next command's.
+    phone_cmd: tokio::sync::Mutex<Late>,
     next_id: AtomicU64,
     ensuring: AtomicBool,
 }
@@ -129,6 +130,9 @@ impl Phone {
     }
 }
 
+/// The answer still owed to a command that timed out.
+type Late = Option<oneshot::Receiver<Vec<String>>>;
+
 /// A command sent to the phone, collecting its answer.
 struct Pending {
     prefix: Option<String>,
@@ -193,6 +197,60 @@ fn stop_audio(st: &mut State) {
     }
 }
 
+/// Start collecting the answer to `cmd`.
+fn ask(pending: &mut Option<Pending>, cmd: &str) -> oneshot::Receiver<Vec<String>> {
+    let (tx, rx) = oneshot::channel();
+    *pending = Some(Pending { prefix: at::response_prefix(cmd), lines: Vec::new(), done: tx });
+    rx
+}
+
+/// A line from the phone: part of the answer to the pending command, or else unsolicited
+/// (returned).
+fn answer(pending: &mut Option<Pending>, line: String) -> Option<String> {
+    if let Some(pend) = pending.as_mut() {
+        if at::is_final(&line) {
+            let mut pend = pending.take().expect("checked above");
+            pend.lines.push(line);
+            let _ = pend.done.send(pend.lines);
+            return None;
+        }
+        if pend.prefix.as_deref().is_some_and(|pre| line.to_ascii_uppercase().starts_with(pre)) {
+            pend.lines.push(line);
+            return None;
+        }
+    }
+    Some(line)
+}
+
+/// Send one command (`send` sets it pending and writes it) and wait for its answer.
+///
+/// The phone answers commands in turn, so a command that timed out still gets its result
+/// later. It stays pending, and the next command waits for that late result (up to
+/// REPLY_WAIT) before it is sent; otherwise the late OK or ERROR would be taken as the
+/// next command's answer.
+async fn request(
+    slot: &tokio::sync::Mutex<Late>,
+    send: impl FnOnce() -> Result<oneshot::Receiver<Vec<String>>>,
+    cmd: &str,
+    wait: Duration,
+) -> Result<Vec<String>> {
+    let mut late = slot.lock().await;
+    if let Some(rx) = late.take()
+        && tokio::time::timeout(REPLY_WAIT, rx).await.is_err()
+    {
+        warn!("the phone still hasn't answered an earlier command; sending {cmd} anyway");
+    }
+    let mut rx = send()?;
+    match tokio::time::timeout(wait, &mut rx).await {
+        Ok(Ok(lines)) => Ok(lines),
+        Ok(Err(_)) => Err(anyhow!("the phone's link closed")),
+        Err(_) => {
+            *late = Some(rx);
+            Err(anyhow!("the phone didn't answer {cmd}"))
+        }
+    }
+}
+
 fn describe(name: &str, old: u32, new: u32) -> Option<String> {
     Some(match (name, new) {
         ("call", 1) if old == 0 => "call active".into(),
@@ -213,7 +271,7 @@ pub async fn start(app: Arc<App>) -> Result<()> {
     let relay = Arc::new(Relay {
         app: app.clone(),
         st: StdMutex::new(State::default()),
-        phone_cmd: tokio::sync::Mutex::new(()),
+        phone_cmd: tokio::sync::Mutex::new(None),
         next_id: AtomicU64::new(1),
         ensuring: AtomicBool::new(false),
     });
@@ -807,42 +865,19 @@ impl Relay {
     fn phone_line(&self, id: u64, line: String) -> Option<String> {
         let mut st = self.st.lock().unwrap();
         let p = st.phone.as_mut().filter(|p| p.id == id)?;
-        if let Some(pend) = p.pending.as_mut() {
-            if at::is_final(&line) {
-                let mut pend = p.pending.take().expect("checked above");
-                pend.lines.push(line);
-                let _ = pend.done.send(pend.lines);
-                return None;
-            }
-            if pend.prefix.as_deref().is_some_and(|pre| line.to_ascii_uppercase().starts_with(pre)) {
-                pend.lines.push(line);
-                return None;
-            }
-        }
-        Some(line)
+        answer(&mut p.pending, line)
     }
 
     /// Send a command to the phone and wait for its answer (information lines, then the result).
     async fn phone_request(&self, cmd: &str, wait: Duration) -> Result<Vec<String>> {
-        let _one = self.phone_cmd.lock().await;
-        let rx = {
+        let send = || {
             let mut st = self.st.lock().unwrap();
             let p = st.phone.as_mut().ok_or_else(|| anyhow!("no phone"))?;
-            let (tx, rx) = oneshot::channel();
-            p.pending = Some(Pending { prefix: at::response_prefix(cmd), lines: Vec::new(), done: tx });
+            let rx = ask(&mut p.pending, cmd);
             p.tx.send(cmd.to_string()).map_err(|_| anyhow!("the phone's link closed"))?;
-            rx
+            Ok(rx)
         };
-        match tokio::time::timeout(wait, rx).await {
-            Ok(Ok(lines)) => Ok(lines),
-            Ok(Err(_)) => Err(anyhow!("the phone's link closed")),
-            Err(_) => {
-                if let Some(p) = self.st.lock().unwrap().phone.as_mut() {
-                    p.pending = None;
-                }
-                Err(anyhow!("the phone didn't answer {cmd}"))
-            }
-        }
+        request(&self.phone_cmd, send, cmd, wait).await
     }
 
     /// The service level connection with the phone, as HFP 1.8 lays it out.
@@ -1132,5 +1167,56 @@ impl Relay {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A phone that answers each command in turn, after a delay.
+    fn phone(answers: Vec<(u64, &'static str)>) -> (Arc<StdMutex<Option<Pending>>>, mpsc::UnboundedSender<String>) {
+        let pending = Arc::new(StdMutex::new(None::<Pending>));
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let p = pending.clone();
+        tokio::spawn(async move {
+            for (ms, reply) in answers {
+                if rx.recv().await.is_none() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                answer(&mut p.lock().unwrap(), reply.to_string());
+            }
+        });
+        (pending, tx)
+    }
+
+    async fn send(slot: &tokio::sync::Mutex<Late>, pending: &StdMutex<Option<Pending>>, tx: &mpsc::UnboundedSender<String>, cmd: &str) -> Result<Vec<String>> {
+        let go = || {
+            let rx = ask(&mut pending.lock().unwrap(), cmd);
+            tx.send(cmd.into()).unwrap();
+            Ok(rx)
+        };
+        request(slot, go, cmd, Duration::from_millis(100)).await
+    }
+
+    #[tokio::test]
+    async fn a_late_answer_is_not_taken_for_the_next_command() {
+        // The phone answers the first command after the wait (ERROR), the second at once (OK).
+        let (pending, tx) = phone(vec![(300, "ERROR"), (10, "OK")]);
+        let slot = tokio::sync::Mutex::new(None);
+        assert!(send(&slot, &pending, &tx, "AT+CHUP").await.is_err());
+        assert_eq!(send(&slot, &pending, &tx, "AT+VGS=9").await.unwrap(), vec!["OK".to_string()]);
+    }
+
+    #[test]
+    fn information_lines_and_unsolicited_lines() {
+        let mut pending = None;
+        let mut rx = ask(&mut pending, "AT+CLCC");
+        assert_eq!(answer(&mut pending, "+CIEV: 2,1".into()), Some("+CIEV: 2,1".into()));
+        assert_eq!(answer(&mut pending, "+CLCC: 1,0,0,0,0".into()), None);
+        assert_eq!(answer(&mut pending, "OK".into()), None);
+        assert_eq!(rx.try_recv().unwrap(), vec!["+CLCC: 1,0,0,0,0".to_string(), "OK".into()]);
+        assert_eq!(answer(&mut pending, "RING".into()), Some("RING".into()));
     }
 }
