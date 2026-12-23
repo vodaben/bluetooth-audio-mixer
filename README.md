@@ -49,10 +49,10 @@ Each section is a card you can collapse; the header of each shows a one-line sta
 
 ## Tested devices and platform
 
-| Hardware | Operating system | Bluetooth adapters | Release archive |
-|---|---|---|---|
-| An x86 PC (64-bit) | Ubuntu 26.04 Desktop | 2× TP-Link TX10UB (USB) | `linux-amd64` |
-| Radxa ZERO 3W (Rockchip RK3566, 64-bit ARM) | Armbian with Ubuntu 26.04, minimal image | 2× TP-Link TX10UB (USB) | `linux-arm64` |
+| Hardware | Operating system | Bluetooth adapters | Release archive | Known issues |
+|---|---|---|---|---|
+| An x86 PC (64-bit) | Ubuntu 26.04 Desktop | 2× TP-Link TX10UB (USB) | `linux-amd64` | – |
+| Radxa ZERO 3W (Rockchip RK3566, 64-bit ARM) | Armbian with Ubuntu 26.04, minimal image | 2× TP-Link TX10UB (USB) | `linux-arm64` | [USB hub not detected when connected at boot](https://github.com/vodaben/bluetooth-audio-mixer/issues/5) |
 
 Calls through the car, with wideband (mSBC) and narrowband (CVSD) voice, were tested with an iPhone and a Tesla.
 
