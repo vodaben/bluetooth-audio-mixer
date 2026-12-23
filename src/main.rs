@@ -166,6 +166,56 @@ struct Runtime {
     no_music: HashMap<Address, (Instant, Option<Instant>)>,
 }
 
+/// Write the settings so a power cut mid-save leaves either the old file or the new one, never
+/// a truncated file: write a temporary file, flush it to disk, then rename it over the old one.
+fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    // Flush the rename too, so the new name is on disk.
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    if let Ok(d) = std::fs::File::open(dir) {
+        d.sync_all().ok();
+    }
+    Ok(())
+}
+
+/// The saved settings, or the defaults when there are none. A damaged file is logged and kept
+/// aside as state.json.bad, rather than silently replaced by defaults on the next save.
+fn load_state(path: &std::path::Path) -> Persisted {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Persisted::default(),
+        Err(e) => {
+            warn!("could not read the saved settings {path:?}: {e}; starting with the defaults");
+            return Persisted::default();
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            // state.json.bad, or .bad.1, .bad.2 ... so an earlier damaged copy isn't replaced.
+            let bad = (0..)
+                .map(|n| {
+                    let mut b = path.as_os_str().to_owned();
+                    b.push(if n == 0 { ".bad".to_string() } else { format!(".bad.{n}") });
+                    PathBuf::from(b)
+                })
+                .find(|b| !b.exists())
+                .expect("an unused name");
+            match std::fs::rename(path, &bad) {
+                Ok(()) => warn!("the saved settings {path:?} are damaged ({e}); starting with the defaults, the old file is kept as {bad:?}"),
+                Err(re) => warn!("the saved settings {path:?} are damaged ({e}); starting with the defaults (could not keep a copy: {re})"),
+            }
+            Persisted::default()
+        }
+    }
+}
+
 fn is_open(until: Option<Instant>) -> bool {
     matches!(until, Some(t) if t > Instant::now())
 }
@@ -189,8 +239,16 @@ struct App {
 
 impl App {
     async fn save(&self) {
-        let p = self.persisted.lock().await.clone();
-        if let Err(e) = tokio::fs::write(&self.cfg.state_file, serde_json::to_vec_pretty(&p).unwrap()).await {
+        // One save at a time, in order: they share the temporary file.
+        static SAVING: Mutex<()> = Mutex::const_new(());
+        let _one = SAVING.lock().await;
+        let data = serde_json::to_vec_pretty(&*self.persisted.lock().await).unwrap();
+        let path = self.cfg.state_file.clone();
+        let r = match tokio::task::spawn_blocking(move || write_atomic(&path, &data)).await {
+            Ok(r) => r,
+            Err(e) => Err(std::io::Error::other(e)),
+        };
+        if let Err(e) = r {
             warn!("could not save state to {:?}: {e}", self.cfg.state_file);
         }
     }
@@ -1719,11 +1777,7 @@ async fn main() -> Result<()> {
     let cfg = Config::from_env()?;
 
     let session = Session::new().await.context("connecting to bluetoothd")?;
-    let persisted: Persisted = tokio::fs::read(&cfg.state_file)
-        .await
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    let persisted = load_state(&cfg.state_file);
 
     let phone = pick_adapter(&session, "phone", persisted.phone_adapter.as_deref(), cfg.phone_addr, "BAM_PHONE_ADAPTER").await?;
     let speaker =
@@ -1798,6 +1852,48 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bam-test-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("state.json")
+    }
+
+    #[test]
+    fn save_replaces_the_file_whole() {
+        let path = scratch("save");
+        std::fs::write(&path, b"{\"output\":\"old\"}").unwrap();
+        // A reader of the old file (or the disk after a power cut) must never see it half
+        // written: the new settings go in a new file that is renamed over the old one.
+        let mut old = std::fs::File::open(&path).unwrap();
+        write_atomic(&path, b"{\"output\":\"new\"}").unwrap();
+        let mut seen = String::new();
+        std::io::Read::read_to_string(&mut old, &mut seen).unwrap();
+        assert_eq!(seen, "{\"output\":\"old\"}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"output\":\"new\"}");
+        assert!(!path.with_extension("json.tmp").exists());
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn damaged_settings_are_kept_aside() {
+        let path = scratch("damaged");
+        std::fs::write(&path, b"{\"output\":\"AA:BB").unwrap();
+        assert!(load_state(&path).output.is_none());
+        assert!(!path.exists(), "the damaged file must not be left for the next save to overwrite");
+        assert_eq!(std::fs::read(path.with_extension("json.bad")).unwrap(), b"{\"output\":\"AA:BB");
+
+        std::fs::write(&path, b"{\"output\":\"AA:BB:CC:DD:EE:FF\"}").unwrap();
+        assert_eq!(load_state(&path).output.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+        assert!(load_state(&path.with_file_name("missing.json")).output.is_none());
+
+        // A second damaged file is kept beside the first, not over it.
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(load_state(&path).output.is_none());
+        assert_eq!(std::fs::read(path.with_extension("json.bad")).unwrap(), b"{\"output\":\"AA:BB");
+        assert_eq!(std::fs::read(path.with_extension("json.bad.1")).unwrap(), b"not json");
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
 
     #[test]
     fn phones_without_music() {
