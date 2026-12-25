@@ -112,19 +112,24 @@ fn string(v: &dyn RefArg) -> Option<String> {
     inner(v).as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
+/// A track field. Some phones send the words "Not Provided" for one they have no value for.
+fn field(v: &dyn RefArg) -> Option<String> {
+    string(v).filter(|s| !s.eq_ignore_ascii_case("not provided"))
+}
+
 fn track(props: &PropMap) -> Option<Track> {
     let (mut title, mut artist, mut album) = (None, None, None);
     let mut it = inner(&*props.get("Track")?.0).as_iter()?;
     while let (Some(k), Some(v)) = (it.next(), it.next()) {
         match k.as_str() {
-            Some("Title") => title = string(v),
-            Some("Artist") => artist = string(v),
-            Some("Album") => album = string(v),
+            Some("Title") => title = field(v),
+            Some("Artist") => artist = field(v),
+            Some("Album") => album = field(v),
             _ => {}
         }
     }
     Some(Track {
-        title: title?,
+        title: title.unwrap_or_default(),
         artist,
         album,
         status: props.get("Status").and_then(|v| string(&*v.0)).unwrap_or_else(|| "stopped".into()),
@@ -132,17 +137,19 @@ fn track(props: &PropMap) -> Option<Track> {
     })
 }
 
-/// One track per phone. A phone can have several players (one per app); the one playing wins.
+/// One track per phone. A phone can have several players (one per app); the one playing wins, and
+/// if that one has no title, the phone is left out rather than shown with another app's old track.
 fn pick(players: Vec<(Address, Track)>) -> HashMap<Address, Track> {
     let mut out: HashMap<Address, Track> = HashMap::new();
     for (addr, t) in players {
         match out.get(&addr) {
-            Some(have) if have.status == "playing" || t.status != "playing" => {}
+            Some(have) if have.status == "playing" || (t.status != "playing" && !have.title.is_empty()) => {}
             _ => {
                 out.insert(addr, t);
             }
         }
     }
+    out.retain(|_, t| !t.title.is_empty());
     out
 }
 
@@ -189,7 +196,18 @@ mod tests {
 
         let mut untitled = PropMap::new();
         untitled.insert("Track".into(), v(Box::new(PropMap::new())));
-        assert_eq!(track(&untitled), None);
+        assert_eq!(track(&untitled).unwrap().title, "");
+
+        for (title, artist, want) in [("Not Provided", "Band", ("", Some("Band"))), ("Song", "Not Provided", ("Song", None))] {
+            let mut meta = PropMap::new();
+            meta.insert("Title".into(), v(Box::new(title.to_string())));
+            meta.insert("Artist".into(), v(Box::new(artist.to_string())));
+            let mut props = PropMap::new();
+            props.insert("Track".into(), v(Box::new(meta)));
+            let msg = dbus::Message::new_method_call("a.b", "/", "a.b", "c").unwrap().append1(props);
+            let got = track(&msg.read1().unwrap()).unwrap();
+            assert_eq!((got.title.as_str(), got.artist.as_deref()), want);
+        }
     }
 
     #[test]
@@ -199,5 +217,9 @@ mod tests {
         let got = pick(vec![(a, t("old", "paused")), (a, t("now", "playing")), (a, t("other", "stopped")), (b, t("b", "paused"))]);
         assert_eq!(got[&a].title, "now");
         assert_eq!(got[&b].title, "b");
+        // An untitled playing player hides the phone, in either order; an untitled idle one doesn't.
+        assert!(pick(vec![(a, t("old", "paused")), (a, t("", "playing"))]).is_empty());
+        assert!(pick(vec![(a, t("", "playing")), (a, t("old", "paused"))]).is_empty());
+        assert_eq!(pick(vec![(a, t("", "stopped")), (a, t("old", "paused"))])[&a].title, "old");
     }
 }
