@@ -138,7 +138,7 @@ fn track(props: &PropMap) -> Option<Track> {
 }
 
 /// One track per phone. A phone can have several players (one per app); the one playing wins, and
-/// if that one has no title, the phone is left out rather than shown with another app's old track.
+/// if that one has no title, the title stays empty rather than being another app's old track.
 fn pick(players: Vec<(Address, Track)>) -> HashMap<Address, Track> {
     let mut out: HashMap<Address, Track> = HashMap::new();
     for (addr, t) in players {
@@ -149,7 +149,6 @@ fn pick(players: Vec<(Address, Track)>) -> HashMap<Address, Track> {
             }
         }
     }
-    out.retain(|_, t| !t.title.is_empty());
     out
 }
 
@@ -217,9 +216,9 @@ mod tests {
         let got = pick(vec![(a, t("old", "paused")), (a, t("now", "playing")), (a, t("other", "stopped")), (b, t("b", "paused"))]);
         assert_eq!(got[&a].title, "now");
         assert_eq!(got[&b].title, "b");
-        // An untitled playing player hides the phone, in either order; an untitled idle one doesn't.
-        assert!(pick(vec![(a, t("old", "paused")), (a, t("", "playing"))]).is_empty());
-        assert!(pick(vec![(a, t("", "playing")), (a, t("old", "paused"))]).is_empty());
+        // An untitled playing player wins, in either order; an untitled idle one doesn't.
+        assert_eq!(pick(vec![(a, t("old", "paused")), (a, t("", "playing"))])[&a], t("", "playing"));
+        assert_eq!(pick(vec![(a, t("", "playing")), (a, t("old", "paused"))])[&a], t("", "playing"));
         assert_eq!(pick(vec![(a, t("", "stopped")), (a, t("old", "paused"))])[&a].title, "old");
     }
 }

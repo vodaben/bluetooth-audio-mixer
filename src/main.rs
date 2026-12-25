@@ -1448,7 +1448,7 @@ async fn api_state(State(app): State<Arc<App>>) -> ApiResult {
         .into_iter()
         .filter(|d| d.paired)
         .map(|mut d| {
-            d.playing = d.addr.parse().ok().and_then(|a| playing.remove(&a));
+            d.playing = d.addr.parse().ok().and_then(|a| playing.remove(&a)).filter(|t| !t.title.is_empty());
             d
         })
         .collect();

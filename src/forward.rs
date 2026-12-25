@@ -81,12 +81,14 @@ pub fn compose(mut inputs: Vec<Input>) -> Forwarded {
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.addr.to_string().cmp(&b.addr.to_string()))
     });
-    let join = |f: &dyn Fn(&Input) -> String| inputs.iter().map(f).collect::<Vec<_>>().join(SEP);
     let status = match inputs.iter().map(|i| rank(&i.track.status)).min() {
         Some(0) => "Playing",
         Some(1) => "Paused",
         _ => "Stopped",
     };
+    // A phone without a title isn't listed, but its status still counts: the car's play button depends on it.
+    inputs.retain(|i| !i.track.title.is_empty());
+    let join = |f: &dyn Fn(&Input) -> String| inputs.iter().map(f).collect::<Vec<_>>().join(SEP);
     Forwarded {
         status: status.into(),
         title: join(&|i| i.track.title.clone()),
@@ -365,6 +367,14 @@ mod tests {
     fn nothing_playing() {
         assert_eq!(compose(vec![]), Forwarded::default());
         assert!(metadata(&Forwarded::default()).is_empty());
+    }
+
+    #[test]
+    fn untitled_phone_counts_as_playing_but_is_not_listed() {
+        let untitled = || input("Ann", "11:11:11:11:11:11", "", Some("Band"), "playing");
+        assert_eq!(compose(vec![untitled()]), Forwarded { status: "Playing".into(), ..Default::default() });
+        let f = compose(vec![untitled(), input("Bob", "22:22:22:22:22:22", "Song", None, "paused")]);
+        assert_eq!((f.status.as_str(), f.title.as_str(), f.artist.as_str()), ("Playing", "Song", "Bob"));
     }
 
     #[test]
