@@ -52,11 +52,11 @@ Each section is a card you can collapse; the header of each shows a one-line sta
 | Hardware | Operating system | Bluetooth adapters | Release archive | Known issues |
 |---|---|---|---|---|
 | An x86 PC (64-bit) | Ubuntu 26.04 Desktop | 2× TP-Link TX10UB (USB) | `linux-amd64` | – |
-| Radxa ZERO 3W (Rockchip RK3566, 64-bit ARM) | Armbian with Ubuntu 26.04, minimal image | 2× TP-Link TX10UB (USB) | `linux-arm64` | [USB hub not detected when connected at boot](https://github.com/vodaben/bluetooth-audio-mixer/issues/5) |
+| Radxa ZERO 3W (Rockchip RK3566, 64-bit ARM) | Armbian with Ubuntu 26.04, minimal image | 2× TP-Link TX10UB (USB) | `linux-arm64` | A Verbatim VAPAH170 USB hub plugged in at boot is not detected ([#5](https://github.com/vodaben/bluetooth-audio-mixer/issues/5)); an ORICO W5PH4 hub works |
 
 Calls through the car, with wideband (mSBC) and narrowband (CVSD) voice, were tested with an iPhone and a Tesla.
 
-- **Hardware.** Mixing phones or relaying a call is light work, so a small board does as well as a PC. Each needs room for two USB adapters. On the Radxa ZERO 3W, the board's own Bluetooth stays unused; the mixer runs on the two USB adapters.
+- **Hardware.** Mixing phones or relaying a call is light work, so a small board does as well as a PC. Each needs room for two USB adapters. On the Radxa ZERO 3W, the board's own Bluetooth stays unused; the mixer runs on the two USB adapters. The adapters share the board's USB 3 host port through a hub. Not every hub starts up when it gets power together with the board, and a stuck hub can only be reset by unplugging it: tested, an ORICO W5PH4 (bus-powered, VIA Labs chip, `2109:2817`) works and a Verbatim VAPAH170 does not.
 - **Operating system.** Ubuntu 26.04 ships the versions the mixer is built against: PipeWire 1.6, WirePlumber 0.5.13 and BlueZ 5.85, with the drivers and firmware for the adapters. As an LTS release it stays supported for years, which suits a machine that is set up once and left running. Armbian's minimal image is the same release without a desktop.
 - **Bluetooth.** Two identical adapters, so either one can face the phones or the speaker, and swapping them in **Advanced** changes nothing else. They carry call voice both ways in wideband as well as narrowband, which calls through the car need. Being USB, they can sit where reception is best.
 
