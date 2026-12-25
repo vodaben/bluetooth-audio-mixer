@@ -112,14 +112,19 @@ fn string(v: &dyn RefArg) -> Option<String> {
     inner(v).as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
+/// A track field. Some phones send the words "Not Provided" for one they have no value for.
+fn field(v: &dyn RefArg) -> Option<String> {
+    string(v).filter(|s| !s.eq_ignore_ascii_case("not provided"))
+}
+
 fn track(props: &PropMap) -> Option<Track> {
     let (mut title, mut artist, mut album) = (None, None, None);
     let mut it = inner(&*props.get("Track")?.0).as_iter()?;
     while let (Some(k), Some(v)) = (it.next(), it.next()) {
         match k.as_str() {
-            Some("Title") => title = string(v),
-            Some("Artist") => artist = string(v),
-            Some("Album") => album = string(v),
+            Some("Title") => title = field(v),
+            Some("Artist") => artist = field(v),
+            Some("Album") => album = field(v),
             _ => {}
         }
     }
@@ -190,6 +195,17 @@ mod tests {
         let mut untitled = PropMap::new();
         untitled.insert("Track".into(), v(Box::new(PropMap::new())));
         assert_eq!(track(&untitled), None);
+
+        for (title, artist, want) in [("Not Provided", "Band", None), ("Song", "Not Provided", Some(("Song", None)))] {
+            let mut meta = PropMap::new();
+            meta.insert("Title".into(), v(Box::new(title.to_string())));
+            meta.insert("Artist".into(), v(Box::new(artist.to_string())));
+            let mut props = PropMap::new();
+            props.insert("Track".into(), v(Box::new(meta)));
+            let msg = dbus::Message::new_method_call("a.b", "/", "a.b", "c").unwrap().append1(props);
+            let got = track(&msg.read1().unwrap());
+            assert_eq!(got.as_ref().map(|t| (t.title.as_str(), t.artist.as_deref())), want);
+        }
     }
 
     #[test]
