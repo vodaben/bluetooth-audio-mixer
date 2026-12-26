@@ -1598,6 +1598,8 @@ async fn api_output_clear(State(app): State<Arc<App>>) -> ApiResult {
         {
             result = app.speaker_op(addr, "disconnect").await;
         }
+        // Again: a keepalive tick that saw it still connected may have released it.
+        app.rt.lock().await.held.insert(addr);
     }
     // Even if that failed. Not before it: the keepalive would choose the connected speaker again.
     app.persisted.lock().await.output = None;
