@@ -184,6 +184,24 @@ Once the car is the output, its display shows what the phones are playing, and i
 
 Some cars only refresh track info when the track changes, so skip a track once if the display stays blank.
 
+### Cover art (optional, experimental)
+
+The mixer can also pass on the cover of the first track listed on the car's display. **This hasn't been tested with a real phone and car yet.** It needs:
+
+- **A car that fetches cover art over Bluetooth** (AVRCP 1.6). Many don't, or look covers up online instead. With the car connected, check on the host: `sdptool records <car's address>` must list an *AV Remote* record with *Version: 0x0106* or later.
+- **A phone that offers it.** Android phones may need AVRCP 1.6 chosen in the developer options.
+- **`obexd` running,** as for contacts: see [docs/calls.md](docs/calls.md).
+- **A patched BlueZ.** BlueZ can't offer cover art to a car. This builds your distribution's own BlueZ with [a small patch](deploy/bluez-cover-art.patch) and runs that `bluetoothd` instead. Copy `patch-bluez.sh` and `bluez-cover-art.patch` from `deploy/` to the host, then:
+
+  ```bash
+  sudo bash patch-bluez.sh            # needs an Ubuntu or Debian host with BlueZ 5.85; installs build tools
+  sudo bash patch-bluez.sh --remove   # back to the packaged bluetoothd
+  ```
+
+  **Run it again after every BlueZ update.** Until then the old build keeps running, without the update's security fixes.
+
+Then unpair the car and phones and pair them again: they may remember what the mixer offered before. The log says `cover art: the car … connected` once the car asks for covers. Covers are 200×200 pixels, and appear a few seconds after the track changes.
+
 ## Configuration
 
 ### Environment variables
@@ -271,6 +289,7 @@ wpctl status                                    # PipeWire graph, run as the aud
 | The car says pairing failed | If it asked for a PIN, set the PIN next to **Let a car find the mixer** to the one the car expects, and try again. |
 | No Bluetooth option on the phone during a call | Calls go through the car only while the car is connected and only for the **Primary phone**: the mixer has no speaker or mic of its own. Check the status under **Primary phone** says *Ready*. |
 | The car shows no track info | Check **Track info on the output** shows the track. If it does, skip a track once: some cars only refresh on a new track. If it shows an error, check the log. |
+| The car shows no cover art | See *Cover art*. In the log, `cover art: the car … connected` means the car asks for covers, and `cover art: connected to …` that the phone offers them. The first cover may need a track change. |
 | The car's buttons do nothing | With no phone playing, they go to the **Primary phone**: choose one, and check it is connected. Use the test buttons in **Output** to see where they go. |
 
 ## Project layout
@@ -282,10 +301,12 @@ src/forward.rs       track info and media buttons between the phones and the car
 src/calls/           calls through the car: hands-free relay, voice links (SCO)
 src/contacts.rs      contacts and recent calls from a chosen phone, for the car
 src/pbap.rs          serves the car that copy (phonebook server)
+src/cover.rs         cover art, from the phones to the car
 static/index.html    the web UI, built into the binary
 deploy/              build and deploy scripts, systemd units, host setup, env example
 deploy/user-config/  PipeWire and WirePlumber drop-ins
 tests/contacts/      contacts copy test against a mock obexd
+tests/cover/         cover art download test against a mock obexd
 docs/calls.md        calls through the car: design, setup, testing
 ```
 

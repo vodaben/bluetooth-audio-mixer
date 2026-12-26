@@ -39,6 +39,7 @@ use tracing::{error, info, warn};
 
 mod calls;
 mod contacts;
+mod cover;
 mod forward;
 mod pbap;
 mod playing;
@@ -1855,6 +1856,9 @@ async fn main() -> Result<()> {
     // The car reads the contacts copy from us. A failure leaves everything else working.
     if let Err(e) = pbap::start(app.clone()).await {
         error!("contacts for the car not served: {e:#}");
+    }
+    if let Err(e) = cover::start(app.clone()) {
+        warn!("cover art for the car not served: {e:#}");
     }
     if std::env::var("BAM_CALL_RELAY").is_ok_and(|v| v == "1" || v == "true") {
         // A failure here leaves music working and shows in the web UI.
