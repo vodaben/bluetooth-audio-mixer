@@ -17,8 +17,8 @@ use bluer::rfcomm::{Profile, ReqError as LinkRefused};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use super::*;
+use contacts::FOLDERS;
 
-const FOLDERS: &[&str] = &["pb", "ich", "och", "mch", "cch"];
 /// PBAP's OBEX target.
 const TARGET: [u8; 16] = [0x79, 0x61, 0x35, 0xf0, 0xf0, 0xc5, 0x11, 0xd8, 0x09, 0x66, 0x08, 0x00, 0x20, 0x0c, 0x9a, 0x66];
 /// Largest OBEX packet we take.
@@ -290,7 +290,7 @@ impl Session {
                     .iter()
                     .filter(|(_, c)| match &search {
                         Some(s) if !s.is_empty() => {
-                            let field = if by_number { numbers(c).join(" ") } else { listing_name(c) };
+                            let field = if by_number { property(c, "TEL").join(" ") } else { listing_name(c) };
                             field.to_lowercase().contains(s.as_str())
                         }
                         _ => true,
@@ -355,31 +355,51 @@ impl Session {
 
 // ───────────────────────────── vCards ─────────────────────────────
 
-/// The value of a vCard property: "N;CHARSET=UTF-8:Doe;John" -> "Doe;John".
-fn property<'a>(card: &'a str, name: &str) -> impl Iterator<Item = &'a str> {
-    let name = name.to_ascii_uppercase();
-    card.lines().filter_map(move |l| {
-        let (key, value) = l.split_once(':')?;
-        let base = key.split(';').next()?.to_ascii_uppercase();
-        (base == name).then_some(value.trim())
-    })
+/// The values of a vCard property: "N;CHARSET=UTF-8:Doe;John" -> "Doe;John".
+fn property(card: &str, name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut lines = card.lines();
+    while let Some(l) = lines.next() {
+        let Some((key, value)) = l.split_once(':') else { continue };
+        let mut value = value.trim().to_string();
+        let encoded = key.to_ascii_uppercase().contains("QUOTED-PRINTABLE");
+        // An encoded value that ends with "=" goes on in the next line.
+        while encoded && value.ends_with('=') {
+            value.pop();
+            value += lines.next().unwrap_or("").trim_end();
+        }
+        if key.split(';').next().is_some_and(|k| k.eq_ignore_ascii_case(name)) {
+            out.push(if encoded { quoted_printable(&value) } else { value });
+        }
+    }
+    out
 }
 
-fn numbers(card: &str) -> Vec<String> {
-    property(card, "TEL").map(str::to_string).collect()
+/// vCard 2.1 writes non-English text this way: "=E9=99=B3" -> "陳". Assumes UTF-8, as phones send.
+fn quoted_printable(s: &str) -> String {
+    let b = s.as_bytes();
+    let hex = |i: usize| b.get(i).and_then(|c| (*c as char).to_digit(16));
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if let (b'=', Some(high), Some(low)) = (b[i], hex(i + 1), hex(i + 2)) {
+            out.push((high * 16 + low) as u8);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).trim().to_string()
 }
 
 /// The name a listing shows: N, else FN, else the first number.
 fn listing_name(card: &str) -> String {
-    let n = property(card, "N").next().unwrap_or("");
-    if !n.trim_matches(';').is_empty() {
-        return n.to_string();
-    }
-    let fname = property(card, "FN").next().unwrap_or("");
-    if !fname.is_empty() {
-        return fname.to_string();
-    }
-    numbers(card).into_iter().next().unwrap_or_default()
+    ["N", "FN", "TEL"]
+        .iter()
+        .filter_map(|p| property(card, p).into_iter().next())
+        .find(|v| !v.trim_matches(';').is_empty())
+        .unwrap_or_default()
 }
 
 fn xml_escape(s: &str) -> String {
@@ -581,6 +601,22 @@ mod tests {
         assert_eq!(s.handle(&setpath(None, 0x02)).await.packet[0], OK); // root
         assert!(s.cwd.is_empty());
         assert!(s.handle(&packet(DISCONNECT, &[])).await.done);
+    }
+
+    #[test]
+    fn names_are_decoded() {
+        let card = |n: &str| format!("BEGIN:VCARD\r\nVERSION:2.1\r\n{n}\r\nTEL:123\r\nEND:VCARD\r\n");
+        let encoded = "N;CHARSET=UTF-8;ENCODING=QUOTED-PRINTABLE:";
+        assert_eq!(listing_name(&card(&format!("{encoded}=E9=99=B3;=E5=A4=A7=E6=96=87"))), "陳;大文");
+        // Split over lines, also in the middle of a letter.
+        assert_eq!(listing_name(&card(&format!("{encoded}=E9=99=\r\n=B3;=E5=A4=A7=\r\n=E6=96=87"))), "陳;大文");
+        // Only encoded values are decoded, and a stray "=" is kept.
+        assert_eq!(listing_name(&card("N:a=41;b")), "a=41;b");
+        assert_eq!(listing_name(&card(&format!("{encoded}a=zz;b"))), "a=zz;b");
+        // No name: FN, else the number. A value cut off at the end doesn't loop.
+        assert_eq!(listing_name(&card("N:;;\r\nFN:Ann")), "Ann");
+        assert_eq!(listing_name(&card("N:;;")), "123");
+        assert_eq!(listing_name(&format!("{encoded}=41=")), "A");
     }
 
     #[tokio::test]

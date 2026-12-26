@@ -7,7 +7,7 @@
 //!   files from `~/phonebook/telecom/{pb,ich,och,mch,cch}/<n>.vcf`, so the copy is written there.
 //!
 //! The copy is refreshed when the chosen phone connects, every 30 minutes while it stays
-//! connected, and from the UI. Choosing no phone deletes it. The agent lets only devices on
+//! connected, and from the UI. Choosing another phone, or none, deletes it. The agent lets only devices on
 //! the output adapter (the car) read it: other phones can't read one phone's contacts.
 
 use super::*;
@@ -25,7 +25,7 @@ const IF_TRANSFER: &str = "org.bluez.obex.Transfer1";
 /// PBAP server (PSE) service class.
 pub const PBAP_PSE: Uuid = Uuid::from_u128(0x0000112f_0000_1000_8000_00805f9b34fb);
 /// Phonebook and call history folders: all, incoming, outgoing, missed, combined calls.
-const FOLDERS: &[&str] = &["pb", "ich", "och", "mch", "cch"];
+pub const FOLDERS: &[&str] = &["pb", "ich", "och", "mch", "cch"];
 const REFRESH: Duration = Duration::from_secs(30 * 60);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -60,11 +60,14 @@ pub fn root() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join("phonebook")
 }
 
-/// Delete the copy (no phone chosen).
+/// Delete the copy (another phone, or none, is chosen). Change `contacts_phone` first: a copy
+/// still running checks it before installing.
 pub async fn clear() {
-    let _ = tokio::fs::remove_dir_all(root()).await;
     with_status(|s| *s = Status::default());
-    info!("contacts: copy removed");
+    match tokio::fs::remove_dir_all(root()).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => warn!("contacts: could not remove the copy: {e}"),
+        _ => info!("contacts: copy removed"),
+    }
 }
 
 /// Called every few seconds: start a copy when the chosen phone has just connected, when the
@@ -99,9 +102,13 @@ pub async fn tick(app: &Arc<App>, now: bool) {
         return;
     }
     let adapter = app.phone.address().await.ok();
+    let app = app.clone();
     tokio::spawn(async move {
-        let r = copy_from(phone, adapter).await;
+        let r = copy_from(phone, adapter, &app.persisted).await;
         with_status(|s| {
+            if s.source != Some(phone) {
+                return; // another phone was chosen meanwhile: this isn't its status
+            }
             s.syncing = false;
             match r {
                 Ok((contacts, calls)) => {
@@ -131,8 +138,12 @@ async fn session_bus() -> Result<Arc<SyncConnection>> {
     Ok(conn)
 }
 
-/// Pull every folder from the phone and swap the new copy in. Returns (contacts, calls).
-async fn copy_from(phone: Address, adapter: Option<Address>) -> Result<(usize, usize)> {
+/// Pull every folder from the phone and swap the new copy in, if the phone is still the one
+/// chosen. Returns (contacts, calls).
+async fn copy_from(phone: Address, adapter: Option<Address>, persisted: &Mutex<Persisted>) -> Result<(usize, usize)> {
+    // One copy at a time: they share the temporary folder.
+    static COPYING: Mutex<()> = Mutex::const_new(());
+    let _one = COPYING.lock().await;
     let conn = session_bus().await?;
     let client = Proxy::new(OBEX, OBEX_PATH, Duration::from_secs(30), conn.clone());
     let mut args = PropMap::new();
@@ -186,12 +197,20 @@ async fn copy_from(phone: Address, adapter: Option<Address>) -> Result<(usize, u
         }
     };
 
-    // Swap the new copy in.
+    // Swap the new copy in. The settings stay locked meanwhile, so the choice can't change between
+    // the check and the swap; whoever changes it deletes the copy afterwards.
+    let settings = persisted.lock().await;
+    if settings.contacts_phone != Some(phone.to_string()) {
+        drop(settings);
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+        return Err(anyhow!("no longer the phone chosen for contacts; copy discarded"));
+    }
     let live = root();
     let old = live.with_extension("old");
     let _ = tokio::fs::remove_dir_all(&old).await;
     let _ = tokio::fs::rename(&live, &old).await;
     tokio::fs::rename(&tmp, &live).await.context("installing the new copy")?;
+    drop(settings);
     let _ = tokio::fs::remove_dir_all(&old).await;
     Ok(counts)
 }
@@ -247,14 +266,25 @@ mod tests {
     #[ignore]
     async fn copies_from_mock_obexd() {
         let phone: super::Address = "00:00:00:00:00:0A".parse().unwrap();
-        let (contacts, calls) = super::copy_from(phone, None).await.unwrap();
+        let chosen = |p: Option<super::Address>| {
+            super::Mutex::new(super::Persisted { contacts_phone: p.map(|a| a.to_string()), ..Default::default() })
+        };
+        let settings = chosen(Some(phone));
+        let (contacts, calls) = super::copy_from(phone, None, &settings).await.unwrap();
         assert_eq!((contacts, calls), (2, 1));
         let pb = super::root().join("telecom");
         assert!(pb.join("pb/0.vcf").exists() && pb.join("pb/2.vcf").exists() && !pb.join("pb/3.vcf").exists());
         assert!(pb.join("mch/1.vcf").exists() && pb.join("ich").is_dir());
         // A second copy replaces the first.
-        super::copy_from(phone, None).await.unwrap();
+        super::copy_from(phone, None, &settings).await.unwrap();
         assert!(!super::root().with_extension("new").exists() && !super::root().with_extension("old").exists());
+        // A copy that ends after another phone, or none, was chosen isn't installed.
+        std::fs::rename(super::root(), super::root().with_extension("kept")).unwrap();
+        for other in [None, Some("00:00:00:00:00:0B".parse().unwrap())] {
+            assert!(super::copy_from(phone, None, &chosen(other)).await.is_err());
+            assert!(!super::root().exists() && !super::root().with_extension("new").exists());
+        }
+        std::fs::rename(super::root().with_extension("kept"), super::root()).unwrap();
     }
 
     #[test]

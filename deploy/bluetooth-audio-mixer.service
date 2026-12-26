@@ -17,6 +17,8 @@ StateDirectory=bluetooth-audio-mixer
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only
+# The contacts copy (~/phonebook) and the phone codec setting (~/.config); filled in by deploy.sh
+ReadWritePaths=-@HOME@
 PrivateTmp=yes
 
 [Install]

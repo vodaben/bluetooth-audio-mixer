@@ -26,8 +26,8 @@ Each section is a card you can collapse; the header of each shows a one-line sta
 
 | Card | What it does |
 |---|---|
-| **Output** | The current speaker or car stereo, its codec and connection state. Connect, disconnect or unset it. **Codec** picks the codec for the output link from the ones the speaker offers (SBC has the least delay, AAC usually sounds a little better), or Auto. **Let a car find the mixer** opens a pairing window on the output adapter. Rename the output adapter (the name the speaker or car sees). **Track info on the output** previews the track info the mixer sends the output, with buttons that press the car's media buttons, to test where they go. **Add an output** scans on the output adapter and lists what it finds by name: pair, connect, **Use as output**, or unpair. |
-| **Phones** | **Pair a new phone** opens the pairing window and shows the pairing code. Set the discoverable name. **Codec** offers phones AAC or SBC, or SBC only for less delay; changing it restarts WirePlumber, and SBC only applies to the output link too. Phones are listed in a call first, then playing, streaming, connected and the rest, by name within each. Trust, disconnect or remove phones. **Contacts for the car** picks the phone whose contacts and recent calls the car gets. **Primary phone** picks the phone whose calls go through the car and that gets the car's media buttons when no phone is playing, and shows the call status. |
+| **Output** | The current speaker or car stereo, its codec and connection state. Connect, disconnect or unset it (unsetting also disconnects it). **Codec** picks the codec for the output link from the ones the speaker offers (SBC has the least delay, AAC usually sounds a little better), or Auto. **Let a car find the mixer** opens a pairing window on the output adapter. Rename the output adapter (the name the speaker or car sees). **Track info on the output** previews the track info the mixer sends the output, with buttons that press the car's media buttons, to test where they go. **Add an output** scans on the output adapter and lists what it finds by name: pair, connect, **Use as output**, or unpair. |
+| **Phones** | **Pair a new phone** opens the pairing window and shows the pairing code. Set the discoverable name. **Codec** offers phones AAC or SBC, or SBC only for less delay; changing it restarts WirePlumber, and SBC only applies to the output link too. aptX HD is never offered, on either link: Android phones pick it and then play no sound. Phones are listed in a call first, then playing, streaming, connected and the rest, by name within each. Trust, disconnect or remove phones. **Contacts for the car** picks the phone whose contacts and recent calls the car gets. **Primary phone** picks the phone whose calls go through the car and that gets the car's media buttons when no phone is playing, and shows the call status. |
 | **Mixer** | Master volume, plus volume and mute for each phone stream, with the codec in use and what the phone is playing (title, artist, album and app, as the phone sends them over AVRCP). |
 | **Advanced** | Choose which adapter faces the phones and which faces the speaker, or swap them. Saving restarts the mixer. |
 | **System** | Each adapter's hardware, state and audio profiles; BlueZ, PipeWire and WirePlumber versions; host OS, kernel and uptime. |
@@ -131,7 +131,7 @@ This expects a dedicated `btaudio` user with linger enabled that runs PipeWire a
 ./deploy/deploy.sh root@<host>
 ```
 
-This installs `/usr/local/bin/bluetooth-audio-mixer`, a systemd unit that runs as `btaudio` with `ProtectSystem=strict`, and `/etc/bluetooth-audio-mixer/env`. It also disables `bt-agent` and `bt-speaker` units if they exist.
+This installs `/usr/local/bin/bluetooth-audio-mixer`, a systemd unit that runs as `btaudio` with `ProtectSystem=strict` (it can write only its state folder and the `btaudio` home folder), and `/etc/bluetooth-audio-mixer/env`. It also disables `bt-agent` and `bt-speaker` units if they exist.
 
 ### After the first install
 
@@ -230,7 +230,7 @@ The web UI uses a small JSON API, which you can script against. Every request ne
 | `POST /api/phone/{mac}/{action}` | `trust`, `disconnect` or `remove` |
 | `POST /api/contacts` | `{"phone": MAC \| null}` chooses the phone whose contacts the car gets; `null` deletes the copy |
 | `POST /api/contacts/sync` | Copy the chosen phone's contacts now |
-| `POST /api/output/clear` | Unset the output speaker |
+| `POST /api/output/clear` | Disconnect and unset the output speaker |
 | `POST /api/name` | `{"name": "…", "adapter": "phone" \| "output"}`; an empty name resets to the host's name |
 | `POST /api/node/{id}/volume` | `{"volume": 0.0–1.0}` for a sink or stream |
 | `POST /api/node/{id}/mute`, `/api/node/{id}/default` | Toggle mute, or make the node the default |
