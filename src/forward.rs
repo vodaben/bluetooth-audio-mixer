@@ -8,6 +8,7 @@
 //! With several phones, the title, artist and album each list every phone's value, separated by
 //! " | ": playing phones first, then by phone name, then by address. A phone that sends no artist
 //! shows its name there, and one that sends no album shows its app's name, so the parts line up.
+//! The cover is the first listed phone's.
 //!
 //! The car's play, pause, stop and skip buttons go to the phone that is playing (the first in
 //! the same order, if several are), or to the primary phone (the one chosen for calls) when
@@ -36,11 +37,14 @@ pub struct Forwarded {
     pub title: String,
     pub artist: String,
     pub album: String,
+    /// The handle of the cover (`cover.rs`), if the car can fetch it.
+    #[serde(skip)]
+    pub cover: Option<String>,
 }
 
 impl Default for Forwarded {
     fn default() -> Self {
-        Self { status: "Stopped".into(), title: String::new(), artist: String::new(), album: String::new() }
+        Self { status: "Stopped".into(), title: String::new(), artist: String::new(), album: String::new(), cover: None }
     }
 }
 
@@ -63,6 +67,8 @@ pub struct Input {
     pub name: String,
     pub addr: Address,
     pub track: playing::Track,
+    /// Our handle for the track's cover.
+    pub cover: Option<String>,
 }
 
 fn rank(status: &str) -> u8 {
@@ -94,12 +100,18 @@ pub fn compose(mut inputs: Vec<Input>) -> Forwarded {
         title: join(&|i| i.track.title.clone()),
         artist: join(&|i| i.track.artist.clone().unwrap_or_else(|| i.name.clone())),
         album: join(&|i| i.track.album.clone().or_else(|| i.track.app.clone()).unwrap_or_else(|| i.name.clone())),
+        // Only the first title's cover: another phone's wouldn't match it.
+        cover: inputs.first().and_then(|i| i.cover.clone()),
     }
 }
 
 /// The connected phones' tracks.
 async fn inputs(app: &App) -> Vec<Input> {
     let mut playing = playing::now_playing(app.phone.name()).await;
+    let mut covers = match app.phone.address().await {
+        Ok(adapter) => cover::update(adapter, &playing),
+        Err(_) => HashMap::new(),
+    };
     let mut v = Vec::new();
     for d in list_devices(&app.phone, None).await {
         let Ok(addr) = d.addr.parse() else { continue };
@@ -108,7 +120,7 @@ async fn inputs(app: &App) -> Vec<Input> {
         }
         if let Some(track) = playing.remove(&addr) {
             let name = if d.alias.is_empty() { d.name.unwrap_or(d.addr) } else { d.alias };
-            v.push(Input { name, addr, track });
+            v.push(Input { name, addr, track, cover: covers.remove(&addr) });
         }
     }
     v
@@ -125,6 +137,10 @@ fn metadata(f: &Forwarded) -> PropMap {
         m.insert("xesam:title".into(), var(f.title.clone()));
         m.insert("xesam:artist".into(), var(vec![f.artist.clone()]));
         m.insert("xesam:album".into(), var(f.album.clone()));
+        if let Some(handle) = &f.cover {
+            // Known only to a patched BlueZ (deploy/patch-bluez.sh); others ignore it.
+            m.insert("bluez:imgHandle".into(), var(handle.clone()));
+        }
     }
     m
 }
@@ -180,13 +196,13 @@ async fn register(conn: &Arc<SyncConnection>, hci: &str, f: &Forwarded) -> Resul
     reply.context("registering the player with BlueZ")
 }
 
-/// Tell BlueZ what changed. A new title, artist or album counts as a new track for the output.
+/// Tell BlueZ what changed. A new title, artist, album or cover counts as a new track for the output.
 fn announce(conn: &SyncConnection, old: &Forwarded, new: &Forwarded) {
     let mut changed = PropMap::new();
     if old.status != new.status {
         changed.insert("PlaybackStatus".into(), var(new.status.clone()));
     }
-    if (&old.title, &old.artist, &old.album) != (&new.title, &new.artist, &new.album) {
+    if (&old.title, &old.artist, &old.album, &old.cover) != (&new.title, &new.artist, &new.album, &new.cover) {
         changed.insert("Metadata".into(), var(metadata(new)));
     }
     if changed.is_empty() {
@@ -331,7 +347,10 @@ mod tests {
                 album: None,
                 status: status.into(),
                 app: Some("Music".into()),
+                cover: None,
+                obex_port: None,
             },
+            cover: None,
         }
     }
 
@@ -380,7 +399,22 @@ mod tests {
     #[test]
     fn one_phone() {
         let f = compose(vec![input("Ann", "11:11:11:11:11:11", "Song", Some("Band"), "paused")]);
-        assert_eq!(f, Forwarded { status: "Paused".into(), title: "Song".into(), artist: "Band".into(), album: "Music".into() });
+        assert_eq!(f, Forwarded { status: "Paused".into(), title: "Song".into(), artist: "Band".into(), album: "Music".into(), cover: None });
+    }
+
+    #[test]
+    fn cover_is_the_first_listed_phones() {
+        let with = |name: &str, addr: &str, status: &str, cover: Option<&str>| Input {
+            cover: cover.map(Into::into),
+            ..input(name, addr, "Song", None, status)
+        };
+        let (a, b) = ("11:11:11:11:11:11", "22:22:22:22:22:22");
+        let f = compose(vec![with("Ann", a, "paused", Some("0000001")), with("Bob", b, "playing", Some("0000002"))]);
+        assert_eq!(f.cover.as_deref(), Some("0000002"));
+        assert!(metadata(&f).contains_key("bluez:imgHandle"));
+        let f = compose(vec![with("Ann", a, "paused", Some("0000001")), with("Bob", b, "playing", None)]);
+        assert_eq!(f.cover, None);
+        assert!(!metadata(&f).contains_key("bluez:imgHandle"));
     }
 
     #[test]

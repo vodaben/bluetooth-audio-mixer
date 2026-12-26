@@ -1,0 +1,115 @@
+Announce cover art to the car (AVRCP 1.6 target), served by bluetooth-audio-mixer.
+
+- avrcp.c: the target record says cover art is available, and where (PSM 0x1201).
+- media.c: a player's "bluez:imgHandle" metadata becomes the track's image handle.
+- player.c: a phone's cover art port (ObexPort) shows without bluetoothd --experimental.
+
+Applied by deploy/patch-bluez.sh. Written against BlueZ 5.85.
+
+diff --git a/profiles/audio/avrcp.c b/profiles/audio/avrcp.c
+index 21bc80b..0bbbf65 100644
+--- a/profiles/audio/avrcp.c
++++ b/profiles/audio/avrcp.c
+@@ -140,6 +140,9 @@
+ #define AVRCP_CT_VERSION		0x0106
+ #define AVRCP_TG_VERSION		0x0106
+ 
++/* bluetooth-audio-mixer answers cover art requests (BIP over OBEX) here */
++#define AVRCP_TG_COVER_ART_PSM		0x1201
++
+ #define AVRCP_SCOPE_MEDIA_PLAYER_LIST			0x00
+ #define AVRCP_SCOPE_MEDIA_PLAYER_VFS			0x01
+ #define AVRCP_SCOPE_SEARCH				0x02
+@@ -376,10 +379,14 @@ static const uint32_t company_ids[] = {
+ static void avrcp_register_notification(struct avrcp *session, uint8_t event);
+ static GList *player_list_settings(struct avrcp_player *player);
+ 
+-static void avrcp_browsing_record(sdp_record_t *record, sdp_data_t *version)
++static void avrcp_browsing_record(sdp_record_t *record, sdp_data_t *version,
++							bool cover_art)
+ {
+-	sdp_list_t *apseq;
+-	uuid_t l2cap, avctp;
++	sdp_list_t *apseq, *obex_l2cap = NULL, *obex_proto = NULL;
++	sdp_list_t *obex_seq = NULL;
++	uuid_t l2cap, avctp, obex;
++	sdp_data_t *obex_psm = NULL;
++	uint16_t obex_port = AVRCP_TG_COVER_ART_PSM;
+ 	sdp_list_t *aproto, *proto[2];
+ 	sdp_data_t *psm;
+ 	uint16_t ap = AVCTP_BROWSING_PSM;
+@@ -396,8 +403,26 @@ static void avrcp_browsing_record(sdp_record_t *record, sdp_data_t *version)
+ 	apseq = sdp_list_append(apseq, proto[1]);
+ 
+ 	aproto = sdp_list_append(NULL, apseq);
++
++	if (cover_art) {
++		obex_l2cap = sdp_list_append(NULL, &l2cap);
++		obex_psm = sdp_data_alloc(SDP_UINT16, &obex_port);
++		obex_l2cap = sdp_list_append(obex_l2cap, obex_psm);
++		obex_seq = sdp_list_append(NULL, obex_l2cap);
++
++		sdp_uuid16_create(&obex, OBEX_UUID);
++		obex_proto = sdp_list_append(NULL, &obex);
++		obex_seq = sdp_list_append(obex_seq, obex_proto);
++
++		aproto = sdp_list_append(aproto, obex_seq);
++	}
++
+ 	sdp_set_add_access_protos(record, aproto);
+ 
++	free(obex_psm);
++	sdp_list_free(obex_l2cap, NULL);
++	sdp_list_free(obex_proto, NULL);
++	sdp_list_free(obex_seq, NULL);
+ 	free(psm);
+ 	sdp_list_free(proto[0], NULL);
+ 	sdp_list_free(proto[1], NULL);
+@@ -457,7 +482,7 @@ static sdp_record_t *avrcp_ct_record(bool browsing)
+ 	/* Additional Protocol Descriptor List */
+ 	if (browsing) {
+ 		feat |= AVRCP_FEATURE_BROWSING;
+-		avrcp_browsing_record(record, version);
++		avrcp_browsing_record(record, version, false);
+ 	}
+ 
+ 	/* Bluetooth Profile Descriptor List */
+@@ -531,8 +556,8 @@ static sdp_record_t *avrcp_tg_record(bool browsing)
+ 
+ 	/* Additional Protocol Descriptor List */
+ 	if (browsing) {
+-		feat |= AVRCP_FEATURE_BROWSING;
+-		avrcp_browsing_record(record, version);
++		feat |= AVRCP_FEATURE_BROWSING | AVRCP_FEATURE_TG_COVERT_ART;
++		avrcp_browsing_record(record, version, true);
+ 	}
+ 
+ 	/* Bluetooth Profile Descriptor List */
+diff --git a/profiles/audio/media.c b/profiles/audio/media.c
+index a7a8575..1007a8d 100644
+--- a/profiles/audio/media.c
++++ b/profiles/audio/media.c
+@@ -2373,6 +2373,9 @@ static gboolean parse_player_metadata(struct media_player *mp,
+ 		} else if (strcasecmp(key, "xesam:trackNumber") == 0) {
+ 			if (!parse_int32_metadata(mp, "TrackNumber", &var))
+ 				return FALSE;
++		} else if (strcasecmp(key, "bluez:imgHandle") == 0) {
++			if (!parse_string_metadata(mp, "ImgHandle", &var))
++				return FALSE;
+ 		} else
+ 			DBG("%s not supported, ignoring", key);
+ 
+diff --git a/profiles/audio/player.c b/profiles/audio/player.c
+index 86e59bc..d2f3f00 100644
+--- a/profiles/audio/player.c
++++ b/profiles/audio/player.c
+@@ -801,8 +801,7 @@ static const GDBusPropertyTable media_player_properties[] = {
+ 	{ "Browsable", "b", get_browsable, NULL, browsable_exists },
+ 	{ "Searchable", "b", get_searchable, NULL, searchable_exists },
+ 	{ "Playlist", "o", get_playlist, NULL, playlist_exists },
+-	{ "ObexPort", "q", get_obexport, NULL, obexport_exists,
+-			G_DBUS_PROPERTY_FLAG_EXPERIMENTAL },
++	{ "ObexPort", "q", get_obexport, NULL, obexport_exists },
+ 	{ }
+ };
+ 
