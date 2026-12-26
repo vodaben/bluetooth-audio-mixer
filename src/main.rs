@@ -505,6 +505,9 @@ impl App {
     // ── speaker operations ──
 
     async fn speaker_op(&self, addr: Address, action: &str) -> Result<()> {
+        // One at a time: they share the flags below, and the first to end would clear the other's.
+        static OPERATING: Mutex<()> = Mutex::const_new(());
+        let _one = OPERATING.lock().await;
         {
             let mut rt = self.rt.lock().await;
             rt.busy = true;
@@ -987,8 +990,14 @@ fn profile_codec(p: &Value) -> Option<(String, String)> {
     (!label.is_empty()).then(|| (label.to_lowercase().replace('-', "_"), label.to_owned()))
 }
 
+/// How long a command may take. A hung PipeWire must not stop the background loop.
+const RUN_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+
 async fn run(cmd: &str, args: &[&str]) -> Result<Vec<u8>> {
-    let out = Command::new(cmd).args(args).output().await.with_context(|| format!("running {cmd}"))?;
+    let out = tokio::time::timeout(RUN_LIMIT, Command::new(cmd).args(args).kill_on_drop(true).output())
+        .await
+        .map_err(|_| anyhow!("{cmd} didn't finish within {} s", RUN_LIMIT.as_secs()))?
+        .with_context(|| format!("running {cmd}"))?;
     if !out.status.success() {
         return Err(anyhow!("{cmd} failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
     }
@@ -1112,7 +1121,8 @@ fn music_link_due(missing_since: Instant, last_try: Option<Instant>, now: Instan
 // ───────────────────────────── phone codecs ─────────────────────────────
 
 /// Phones choose the codec themselves, from the ones we offer, so the only lever is which codecs
-/// WirePlumber registers with BlueZ. This drop-in limits them to SBC; without it every codec is offered.
+/// WirePlumber registers with BlueZ. This drop-in limits them to SBC; without it the list in
+/// 51-bt-mixer.conf applies (every codec but aptX HD).
 /// It applies to the output link too: WirePlumber has one codec list for both sides.
 fn phone_codecs_file() -> Result<PathBuf> {
     let base = match std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
@@ -1123,10 +1133,11 @@ fn phone_codecs_file() -> Result<PathBuf> {
 }
 
 const SBC_ONLY_CONF: &str = "\
-# Written by bluetooth-audio-mixer (Phones > Codec: SBC only). Delete it to offer every codec.
+# Written by bluetooth-audio-mixer (Phones > Codec: SBC only). Delete it to offer the codecs in 51-bt-mixer.conf.
 # WirePlumber has one codec list, so this applies to the output link as well.
 monitor.bluez.properties = {
-  bluez5.codecs = [ sbc sbc_xq ]
+  # Without \"override.\" WirePlumber would add these to the list in 51-bt-mixer.conf.
+  override.bluez5.codecs = [ sbc sbc_xq ]
 }
 ";
 
@@ -1158,6 +1169,14 @@ async fn set_phone_codecs(mode: &str) -> Result<()> {
     // Drops Bluetooth audio for a few seconds; phones and the output reconnect on their own.
     run("systemctl", &["--user", "restart", "wireplumber"]).await?;
     Ok(())
+}
+
+/// Rewrite an SBC-only drop-in from an older version, which no longer limits the codecs.
+async fn refresh_phone_codecs() -> Result<()> {
+    match tokio::fs::read_to_string(phone_codecs_file()?).await {
+        Ok(old) if old != SBC_ONLY_CONF => set_phone_codecs("sbc").await,
+        _ => Ok(()),
+    }
 }
 
 // ───────────────────────────── system info ─────────────────────────────
@@ -1560,7 +1579,16 @@ async fn api_name(State(app): State<Arc<App>>, Json(b): Json<NameBody>) -> ApiRe
     app.save().await;
     ok()
 }
+/// Unset the output. It is disconnected and held too, or the keepalive would choose it again.
 async fn api_output_clear(State(app): State<Arc<App>>) -> ApiResult {
+    if let Some(addr) = app.output().await {
+        if let Ok(d) = app.speaker.device(addr)
+            && d.is_connected().await.unwrap_or(false)
+        {
+            app.speaker_op(addr, "disconnect").await?;
+        }
+        app.rt.lock().await.held.insert(addr);
+    }
     app.persisted.lock().await.output = None;
     app.save().await;
     ok()
@@ -1618,28 +1646,31 @@ struct ContactsBody {
     phone: Option<String>,
 }
 
+/// A phone chosen in the UI, which must be paired; None or "" for no phone.
+async fn paired_phone(app: &App, phone: Option<&str>) -> Result<Option<Address>> {
+    let Some(s) = phone.filter(|s| !s.is_empty()) else { return Ok(None) };
+    let a = parse_addr(s)?;
+    let paired = match app.phone.device(a) {
+        Ok(d) => d.is_paired().await.unwrap_or(false),
+        Err(_) => false,
+    };
+    if !paired {
+        return Err(anyhow!("{a} is not a paired phone"));
+    }
+    Ok(Some(a))
+}
+
 /// Choose the phone whose contacts and call history the car gets.
 async fn api_contacts(State(app): State<Arc<App>>, Json(b): Json<ContactsBody>) -> ApiResult {
-    let phone = match b.phone.as_deref().filter(|s| !s.is_empty()) {
-        Some(s) => {
-            let a = parse_addr(s)?;
-            let paired = match app.phone.device(a) {
-                Ok(d) => d.is_paired().await.unwrap_or(false),
-                Err(_) => false,
-            };
-            if !paired {
-                return Err(anyhow!("{a} is not a paired phone").into());
-            }
-            Some(a)
-        }
-        None => None,
-    };
-    app.persisted.lock().await.contacts_phone = phone.map(|a| a.to_string());
+    let phone = paired_phone(&app, b.phone.as_deref()).await?;
+    let chosen = phone.map(|a| a.to_string());
+    let before = std::mem::replace(&mut app.persisted.lock().await.contacts_phone, chosen.clone());
     app.save().await;
-    match phone {
-        Some(_) => contacts::tick(&app, true).await,
-        None => contacts::clear().await,
+    // The car must not keep getting the previous phone's contacts until the new one is copied.
+    if chosen.is_none() || chosen != before {
+        contacts::clear().await;
     }
+    contacts::tick(&app, true).await;
     ok()
 }
 
@@ -1655,20 +1686,7 @@ struct CallsBody {
 
 /// Choose the phone whose calls go through the car.
 async fn api_calls_set(State(app): State<Arc<App>>, Json(b): Json<CallsBody>) -> ApiResult {
-    let phone = match b.phone.as_deref().filter(|s| !s.is_empty()) {
-        Some(s) => {
-            let a = parse_addr(s)?;
-            let paired = match app.phone.device(a) {
-                Ok(d) => d.is_paired().await.unwrap_or(false),
-                Err(_) => false,
-            };
-            if !paired {
-                return Err(anyhow!("{a} is not a paired phone").into());
-            }
-            Some(a)
-        }
-        None => None,
-    };
+    let phone = paired_phone(&app, b.phone.as_deref()).await?;
     app.persisted.lock().await.calls_phone = phone.map(|a| a.to_string());
     app.save().await;
     calls::phone_changed(phone);
@@ -1738,6 +1756,18 @@ async fn auth(State(app): State<Arc<App>>, req: Request, next: Next) -> Response
     next.run(req).await
 }
 
+/// Finish every request even if the browser goes away. axum drops the handler then, which would
+/// skip its cleanup: `busy` and `pairing_out` stay set, or a contacts copy isn't deleted.
+async fn run_to_end(req: Request, next: Next) -> Response {
+    match tokio::spawn(next.run(req)).await {
+        Ok(r) => r,
+        Err(e) => {
+            error!("request failed: {e}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
 async fn find_adapter(session: &Session, addr: Address) -> Result<Adapter> {
     for name in session.adapter_names().await? {
         let a = session.adapter(&name)?;
@@ -1775,6 +1805,9 @@ async fn main() -> Result<()> {
         unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={dir}/bus")) };
     }
     let cfg = Config::from_env()?;
+    if let Err(e) = refresh_phone_codecs().await {
+        warn!("updating the SBC-only codec setting: {e:#}");
+    }
 
     let session = Session::new().await.context("connecting to bluetoothd")?;
     let persisted = load_state(&cfg.state_file);
@@ -1840,6 +1873,7 @@ async fn main() -> Result<()> {
         .route("/api/node/{id}/volume", post(api_volume))
         .route("/api/node/{id}/mute", post(api_mute))
         .route("/api/node/{id}/default", post(api_default))
+        .layer(middleware::from_fn(run_to_end))
         .layer(middleware::from_fn_with_state(app.clone(), auth))
         .with_state(app);
 
@@ -1873,6 +1907,36 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"output\":\"new\"}");
         assert!(!path.with_extension("json.tmp").exists());
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[tokio::test]
+    async fn requests_finish_when_the_client_leaves() {
+        use tokio::{io::AsyncWriteExt, sync::mpsc};
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let handler = move || async move {
+            tx.send("started").unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            tx.send("finished").unwrap();
+        };
+        let api = Router::new().route("/", post(handler)).layer(middleware::from_fn(run_to_end));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, api).await });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client.write_all(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+        assert_eq!(rx.recv().await, Some("started"));
+        drop(client);
+        let end = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap();
+        assert_eq!(end, Some("finished"));
+    }
+
+    #[tokio::test]
+    async fn hung_commands_are_given_up() {
+        let start = Instant::now();
+        let e = run("sleep", &["30"]).await.unwrap_err();
+        assert!(e.to_string().contains("didn't finish"), "{e}");
+        assert!(start.elapsed() < Duration::from_secs(10));
+        assert_eq!(run("echo", &["hi"]).await.unwrap(), b"hi\n");
     }
 
     #[test]

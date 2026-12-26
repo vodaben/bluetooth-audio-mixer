@@ -433,9 +433,8 @@ function render(s) {
   $("sum-mixer").textContent = (s.mixer.streams.length ? `${s.mixer.streams.length} streaming` : "idle")
     + (nowPlaying.length === 1 ? ` · ${trackText(nowPlaying[0])}` : nowPlaying.length > 1 ? ` · ${nowPlaying.length} playing` : "");
 
-  if (s.last_error) toast(s.last_error), post_clear_error();
+  if (s.last_error) toast(s.last_error);
 }
-function post_clear_error() { /* errors are shown once; the server keeps only the latest */ }
 
 async function refresh() {
   try {

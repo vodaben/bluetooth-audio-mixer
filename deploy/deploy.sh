@@ -16,7 +16,8 @@ cd "$(dirname "$0")/.."
 set -euo pipefail
 install -m 0755 /tmp/bluetooth-audio-mixer.new /usr/local/bin/bluetooth-audio-mixer
 UID_BT=$(id -u btaudio)
-sed "s/@UID@/$UID_BT/" /tmp/bluetooth-audio-mixer.service > /etc/systemd/system/bluetooth-audio-mixer.service
+HOME_BT=$(getent passwd btaudio | cut -d: -f6)
+sed -e "s/@UID@/$UID_BT/" -e "s|@HOME@|$HOME_BT|" /tmp/bluetooth-audio-mixer.service > /etc/systemd/system/bluetooth-audio-mixer.service
 install -d -m 0750 -o root -g btaudio /etc/bluetooth-audio-mixer
 if [ ! -f /etc/bluetooth-audio-mixer/env ]; then
   PASS=$(head -c 18 /dev/urandom | base64 | tr -d '/+=')

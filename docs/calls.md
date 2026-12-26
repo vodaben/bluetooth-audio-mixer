@@ -101,7 +101,7 @@ Two parts do this:
 - **From the phone** (`src/contacts.rs`). BlueZ's OBEX service, `obexd`, is a PBAP client: the mixer has it pull the chosen phone's contacts and its incoming, outgoing, missed and combined call lists through the phone adapter, and keeps them as vCard files in `~/phonebook/telecom/{pb,ich,och,mch,cch}/`.
 - **To the car** (`src/pbap.rs`). The mixer is the car's PBAP server and serves that copy, both ways cars read it: whole lists (`telecom/pb.vcf`, `telecom/ich.vcf`, …) and browsing with search. `obexd` has a PBAP server too, but which address book it serves is fixed when it is built, and Ubuntu's serves the Evolution desktop address book, with no recent calls. So `obexd` runs with `-P mas,pbap`: no phonebook server, no messages. `CALLS=1 ./deploy/deploy-ubuntu.sh` installs that as `~/.config/systemd/user/obex.service.d/bluetooth-audio-mixer.conf`.
 
-So the car reads a **copy**, not the phone live. The copy is refreshed when the chosen phone connects, every 30 minutes while it stays connected, and with **Copy now**. Choosing **None** or removing the phone deletes the copy.
+So the car reads a **copy**, not the phone live. The copy is refreshed when the chosen phone connects, every 30 minutes while it stays connected, and with **Copy now**. Choosing another phone or **None**, or removing the phone, deletes the copy.
 
 **Privacy.** The copy sits on the mixer's disk, in the service user's home. Only devices on the output adapter (the car) may read it. The pairing agent refuses contacts requests from devices on the phone adapter, so one phone can't read another phone's contacts.
 
