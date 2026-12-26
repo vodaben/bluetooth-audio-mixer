@@ -184,36 +184,31 @@ fn write_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The saved settings, or the defaults when there are none. A damaged file is logged and kept
-/// aside as state.json.bad, rather than silently replaced by defaults on the next save.
+/// The saved settings, or the defaults when there are none. A damaged or unreadable file is logged
+/// and kept aside as state.json.bad, rather than silently replaced by defaults on the next save.
 fn load_state(path: &std::path::Path) -> Persisted {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
+    let problem = match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(p) => return p,
+            Err(e) => format!("are damaged ({e})"),
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Persisted::default(),
-        Err(e) => {
-            warn!("could not read the saved settings {path:?}: {e}; starting with the defaults");
-            return Persisted::default();
-        }
+        Err(e) => format!("could not be read ({e})"),
     };
-    match serde_json::from_slice(&bytes) {
-        Ok(p) => p,
-        Err(e) => {
-            // state.json.bad, or .bad.1, .bad.2 ... so an earlier damaged copy isn't replaced.
-            let bad = (0..)
-                .map(|n| {
-                    let mut b = path.as_os_str().to_owned();
-                    b.push(if n == 0 { ".bad".to_string() } else { format!(".bad.{n}") });
-                    PathBuf::from(b)
-                })
-                .find(|b| !b.exists())
-                .expect("an unused name");
-            match std::fs::rename(path, &bad) {
-                Ok(()) => warn!("the saved settings {path:?} are damaged ({e}); starting with the defaults, the old file is kept as {bad:?}"),
-                Err(re) => warn!("the saved settings {path:?} are damaged ({e}); starting with the defaults (could not keep a copy: {re})"),
-            }
-            Persisted::default()
-        }
+    // state.json.bad, or .bad.1, .bad.2 ... so an earlier copy isn't replaced.
+    let bad = (0..)
+        .map(|n| {
+            let mut b = path.as_os_str().to_owned();
+            b.push(if n == 0 { ".bad".to_string() } else { format!(".bad.{n}") });
+            PathBuf::from(b)
+        })
+        .find(|b| !b.exists())
+        .expect("an unused name");
+    match std::fs::rename(path, &bad) {
+        Ok(()) => warn!("the saved settings {path:?} {problem}; starting with the defaults, the old file is kept as {bad:?}"),
+        Err(re) => warn!("the saved settings {path:?} {problem}; starting with the defaults (could not keep a copy: {re})"),
     }
+    Persisted::default()
 }
 
 fn is_open(until: Option<Instant>) -> bool {
@@ -837,6 +832,11 @@ async fn sweep_outputs(app: Arc<App>) {
             break;
         }
         match tokio::time::timeout(Duration::from_secs(15), d.connect()).await {
+            // Disconnected or unset in the UI while this was connecting.
+            Ok(Ok(())) if app.rt.lock().await.held.contains(&a) => {
+                info!("output {a} was unset or disconnected meanwhile; disconnecting it");
+                let _ = d.disconnect().await;
+            }
             Ok(Ok(())) => {
                 connected = Some(a);
                 break;
@@ -1173,8 +1173,16 @@ async fn set_phone_codecs(mode: &str) -> Result<()> {
 
 /// Rewrite an SBC-only drop-in from an older version, which no longer limits the codecs.
 async fn refresh_phone_codecs() -> Result<()> {
-    match tokio::fs::read_to_string(phone_codecs_file()?).await {
-        Ok(old) if old != SBC_ONLY_CONF => set_phone_codecs("sbc").await,
+    let file = phone_codecs_file()?;
+    match tokio::fs::read_to_string(&file).await {
+        Ok(old) if old != SBC_ONLY_CONF => {
+            let r = set_phone_codecs("sbc").await;
+            if r.is_err() {
+                // Not applied: put the old text back, so the next start tries again.
+                let _ = tokio::fs::write(&file, old).await;
+            }
+            r
+        }
         _ => Ok(()),
     }
 }
@@ -1581,16 +1589,22 @@ async fn api_name(State(app): State<Arc<App>>, Json(b): Json<NameBody>) -> ApiRe
 }
 /// Unset the output. It is disconnected and held too, or the keepalive would choose it again.
 async fn api_output_clear(State(app): State<Arc<App>>) -> ApiResult {
+    let mut result = Ok(());
     if let Some(addr) = app.output().await {
+        // Before the check: a reconnect that ends after it sees this and disconnects.
+        app.rt.lock().await.held.insert(addr);
         if let Ok(d) = app.speaker.device(addr)
             && d.is_connected().await.unwrap_or(false)
         {
-            app.speaker_op(addr, "disconnect").await?;
+            result = app.speaker_op(addr, "disconnect").await;
         }
+        // Again: a keepalive tick that saw it still connected may have released it.
         app.rt.lock().await.held.insert(addr);
     }
+    // Even if that failed. Not before it: the keepalive would choose the connected speaker again.
     app.persisted.lock().await.output = None;
     app.save().await;
+    result?;
     ok()
 }
 #[derive(Deserialize)]
@@ -1956,6 +1970,11 @@ mod tests {
         assert!(load_state(&path).output.is_none());
         assert_eq!(std::fs::read(path.with_extension("json.bad")).unwrap(), b"{\"output\":\"AA:BB");
         assert_eq!(std::fs::read(path.with_extension("json.bad.1")).unwrap(), b"not json");
+
+        // So is one that can't be read (a folder in its place fails to read, even for root).
+        std::fs::create_dir(&path).unwrap();
+        assert!(load_state(&path).output.is_none());
+        assert!(!path.exists() && path.with_extension("json.bad.2").is_dir());
         std::fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 

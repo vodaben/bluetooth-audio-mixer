@@ -133,6 +133,13 @@ This expects a dedicated `btaudio` user with linger enabled that runs PipeWire a
 
 This installs `/usr/local/bin/bluetooth-audio-mixer`, a systemd unit that runs as `btaudio` with `ProtectSystem=strict` (it can write only its state folder and the `btaudio` home folder), and `/etc/bluetooth-audio-mixer/env`. It also disables `bt-agent` and `bt-speaker` units if they exist.
 
+`deploy.sh` doesn't copy the drop-ins. **When you upgrade from 1.0.1 or older,** copy `51-bt-mixer.conf` again and restart WirePlumber, or phones can still pick aptX HD and play no sound:
+
+```bash
+ssh root@<host> 'install -o btaudio -g btaudio -m 0644 /dev/stdin ~btaudio/.config/wireplumber/wireplumber.conf.d/51-bt-mixer.conf &&
+  systemctl --user -M btaudio@ restart wireplumber' < deploy/user-config/51-bt-mixer.conf
+```
+
 ### After the first install
 
 The env file starts as a copy of `deploy/env.example`, which has placeholder adapter addresses, so the service won't start until you set them.
