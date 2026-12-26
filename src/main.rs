@@ -1589,17 +1589,20 @@ async fn api_name(State(app): State<Arc<App>>, Json(b): Json<NameBody>) -> ApiRe
 }
 /// Unset the output. It is disconnected and held too, or the keepalive would choose it again.
 async fn api_output_clear(State(app): State<Arc<App>>) -> ApiResult {
+    let mut result = Ok(());
     if let Some(addr) = app.output().await {
         // Before the check: a reconnect that ends after it sees this and disconnects.
         app.rt.lock().await.held.insert(addr);
         if let Ok(d) = app.speaker.device(addr)
             && d.is_connected().await.unwrap_or(false)
         {
-            app.speaker_op(addr, "disconnect").await?;
+            result = app.speaker_op(addr, "disconnect").await;
         }
     }
+    // Even if that failed. Not before it: the keepalive would choose the connected speaker again.
     app.persisted.lock().await.output = None;
     app.save().await;
+    result?;
     ok()
 }
 #[derive(Deserialize)]
