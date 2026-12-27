@@ -1,6 +1,7 @@
 Announce cover art to the car (AVRCP 1.6 target), served by bluetooth-audio-mixer.
 
 - avrcp.c: the target record says cover art is available, and where (PSM 0x1201).
+- avrcp.c: a car that selects the player already in use keeps getting track changes.
 - media.c: a player's "bluez:imgHandle" metadata becomes the track's image handle.
 - player.c: a phone's cover art port (ObexPort) shows without bluetoothd --experimental.
 
@@ -85,6 +86,20 @@ index 21bc80b..0bbbf65 100644
  	}
  
  	/* Bluetooth Profile Descriptor List */
+@@ -1883,8 +1908,12 @@ static uint8_t avrcp_handle_set_addressed_player(struct avrcp *session,
+ 	/* Don't emit player changed immediately since PTS expect the
+ 	 * response of SetAddressedPlayer before the event.
++	 * Not if it is the current player already: the event cancels the car's
++	 * notifications, and a Tesla doesn't register for them again.
+ 	 */
+-	player->changed_id = g_idle_add(notify_addressed_player_changed,
++	if (player != target_get_player(session))
++		player->changed_id = g_idle_add(
++						notify_addressed_player_changed,
+ 								player);
+ 
+ 	return AVC_CTYPE_ACCEPTED;
+ 
 diff --git a/profiles/audio/media.c b/profiles/audio/media.c
 index a7a8575..1007a8d 100644
 --- a/profiles/audio/media.c
