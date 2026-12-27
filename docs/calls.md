@@ -29,6 +29,8 @@ phone ──HFP──► phone adapter          car adapter ──HFP──► c
 
 **Voice typing.** An iPhone's voice typing opens the voice link without reporting a call. The relay passes that on too, so it can use the car's mic.
 
+**Sound that stays on the phone.** A Tesla refuses the voice link after it connects, until the driver presses **Transfer call** during a call. After that it takes every voice link, voice typing's too, until it disconnects. Until then the log says `the car ended its voice link` a few milliseconds after `voice: relaying`. Why it starts out this way isn't known.
+
 **Contacts and recent calls** come from a copy, as before (`src/contacts.rs`). See *Contacts* below.
 
 ### What it depends on
