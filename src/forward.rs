@@ -200,7 +200,8 @@ fn announce(conn: &SyncConnection, old: &Forwarded, new: &Forwarded) {
     let _ = conn.send(sig.to_emit_message(&DPath::from(PLAYER_PATH)));
 }
 
-async fn bluez_owner(conn: &Arc<SyncConnection>) -> Result<String> {
+/// bluetoothd's bus name: a new one means it restarted. An error while it isn't running.
+pub async fn bluez_owner(conn: &Arc<SyncConnection>) -> Result<String> {
     let dbus = Proxy::new("org.freedesktop.DBus", "/org/freedesktop/DBus", Duration::from_secs(2), conn.clone());
     let (owner,): (String,) =
         dbus.method_call("org.freedesktop.DBus", "GetNameOwner", ("org.bluez",)).await.context("bluetoothd is not running")?;
