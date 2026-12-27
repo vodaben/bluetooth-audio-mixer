@@ -692,13 +692,20 @@ impl App {
 
 // ───────────────────────────── background ─────────────────────────────
 
-async fn background(app: Arc<App>) {
+async fn background(app: Arc<App>, bluez: String) {
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     let mut n: u64 = 0;
     loop {
         tick.tick().await;
         n += 1;
 
+        // bluetoothd forgot our pairing agent and our calls and phonebook profiles: register them again.
+        if let Ok(conn) = playing::system_bus().await
+            && forward::bluez_owner(&conn).await.is_ok_and(|now| now != bluez)
+        {
+            error!("bluetoothd restarted; exiting so systemd restarts us");
+            std::process::exit(1);
+        }
         // An adapter that vanished (unplugged, renumbered) leaves stale handles: restart cleanly.
         if app.phone.address().await.is_err() || app.speaker.address().await.is_err() {
             error!("a Bluetooth adapter disappeared; exiting so systemd restarts us");
@@ -1824,6 +1831,8 @@ async fn main() -> Result<()> {
     }
 
     let session = Session::new().await.context("connecting to bluetoothd")?;
+    // Before anything is registered with it.
+    let bluez = forward::bluez_owner(&playing::system_bus().await?).await?;
     let persisted = load_state(&cfg.state_file);
 
     let phone = pick_adapter(&session, "phone", persisted.phone_adapter.as_deref(), cfg.phone_addr, "BAM_PHONE_ADAPTER").await?;
@@ -1849,7 +1858,7 @@ async fn main() -> Result<()> {
     let listen = cfg.listen;
     let app = Arc::new(App { cfg, session: session.clone(), phone, speaker, persisted: Mutex::new(persisted), rt: Mutex::new(Runtime::default()), started: Instant::now() });
     let _agent = register_agent(&session, &app).await.context("registering pairing agent")?;
-    tokio::spawn(background(app.clone()));
+    tokio::spawn(background(app.clone(), bluez));
     // Show the car or speaker what the phones are playing.
     forward::start(app.clone());
     // The car reads the contacts copy from us. A failure leaves everything else working.
