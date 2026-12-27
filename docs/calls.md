@@ -27,6 +27,8 @@ phone ──HFP──► phone adapter          car adapter ──HFP──► c
 
 **Ringing.** The car plays its own ring tone. If the phone sends its ring tone over the voice link (in-band ringing, as iPhones do), the relay holds that link open but doesn't pass it on. The voice reaches the car once the call is answered, or while an outgoing call is ringing.
 
+**Voice typing.** An iPhone's voice typing opens the voice link without reporting a call. The relay passes that on too, so it can use the car's mic.
+
 **Contacts and recent calls** come from a copy, as before (`src/contacts.rs`). See *Contacts* below.
 
 ### What it depends on
