@@ -22,7 +22,7 @@ use contacts::FOLDERS;
 /// PBAP's OBEX target.
 const TARGET: [u8; 16] = [0x79, 0x61, 0x35, 0xf0, 0xf0, 0xc5, 0x11, 0xd8, 0x09, 0x66, 0x08, 0x00, 0x20, 0x0c, 0x9a, 0x66];
 /// Largest OBEX packet we take.
-const OUR_MAX: u16 = 0x2000;
+pub const OUR_MAX: u16 = 0x2000;
 const CONNECTION_ID: u32 = 1;
 
 // OBEX opcodes (final bit set) and response codes.
@@ -34,14 +34,14 @@ const ABORT: u8 = 0xff;
 const FINAL: u8 = 0x80;
 const CONTINUE: u8 = 0x90;
 const OK: u8 = 0xa0;
-const BAD_REQUEST: u8 = 0xc0;
-const NOT_FOUND: u8 = 0xc4;
+pub const BAD_REQUEST: u8 = 0xc0;
+pub const NOT_FOUND: u8 = 0xc4;
 const NOT_ACCEPTABLE: u8 = 0xc6;
 const NOT_IMPLEMENTED: u8 = 0xd1;
 
 // OBEX headers.
 const H_NAME: u8 = 0x01;
-const H_TYPE: u8 = 0x42;
+pub const H_TYPE: u8 = 0x42;
 const H_TARGET: u8 = 0x46;
 const H_BODY: u8 = 0x48;
 const H_END_OF_BODY: u8 = 0x49;
@@ -98,15 +98,18 @@ pub async fn start(app: Arc<App>) -> Result<()> {
     Ok(())
 }
 
-struct Session {
+/// One OBEX connection from the car: the phonebook, or cover art (`cover.rs` answers its GETs).
+pub struct Session {
+    target: &'static [u8; 16],
     root: PathBuf,
     /// Current folder, from the root: e.g. ["telecom", "pb"].
     cwd: Vec<String>,
-    /// Largest packet the car takes.
+    /// Largest packet the car takes, and the most the link carries.
     max_out: usize,
+    link_max: usize,
     /// GET headers that came in non-final packets.
     get_headers: Vec<(u8, Vec<u8>)>,
-    /// The rest of a GET response still to be sent, with its application parameters.
+    /// The rest of a GET response still to be sent, with the headers to send first.
     pending: Option<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -118,10 +121,14 @@ struct Reply {
 
 impl Session {
     fn new(root: PathBuf) -> Self {
-        Self { root, cwd: Vec::new(), max_out: 255, get_headers: Vec::new(), pending: None }
+        Self { target: &TARGET, root, cwd: Vec::new(), max_out: 255, link_max: 0xffff, get_headers: Vec::new(), pending: None }
     }
 
-    async fn run<R: AsyncRead + Unpin>(&mut self, mut rd: R, wr: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
+    pub fn for_covers(link_max: u16) -> Self {
+        Self { target: &cover::TARGET, link_max: link_max.into(), ..Self::new(PathBuf::new()) }
+    }
+
+    pub async fn run<R: AsyncRead + Unpin>(&mut self, mut rd: R, wr: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
@@ -155,15 +162,15 @@ impl Session {
                     return reply(response(BAD_REQUEST, &[]));
                 }
                 let theirs = u16::from_be_bytes([p[5], p[6]]) as usize;
-                self.max_out = theirs.clamp(255, 0xffff);
+                self.max_out = theirs.min(self.link_max).max(255);
                 let headers = parse_headers(&p[7..]).unwrap_or_default();
-                if !headers.iter().any(|(h, v)| *h == H_TARGET && v[..] == TARGET) {
+                if !headers.iter().any(|(h, v)| *h == H_TARGET && v[..] == self.target[..]) {
                     return reply(response(NOT_ACCEPTABLE, &[]));
                 }
                 let mut body = vec![0x10, 0x00];
                 body.extend_from_slice(&OUR_MAX.to_be_bytes());
                 body.extend(header_u32(H_CONNECTION_ID, CONNECTION_ID));
-                body.extend(header_bytes(H_WHO, &TARGET));
+                body.extend(header_bytes(H_WHO, self.target));
                 reply(response(OK, &body))
             }
             DISCONNECT => Reply { packet: response(OK, &[]), done: true },
@@ -190,9 +197,15 @@ impl Session {
                     return reply(response(CONTINUE, &[])); // more request headers to come
                 }
                 let headers = std::mem::take(&mut self.get_headers);
-                match self.get(&headers).await {
-                    Ok((body, params)) => {
-                        self.pending = Some((body, params));
+                let got = if self.target == &cover::TARGET {
+                    cover::get(&headers)
+                } else {
+                    let app_params = |p: Vec<u8>| if p.is_empty() { p } else { header_bytes(H_APP_PARAMS, &p) };
+                    self.get(&headers).await.map(|(body, params)| (body, app_params(params)))
+                };
+                match got {
+                    Ok(response) => {
+                        self.pending = Some(response);
                         reply(self.next_part())
                     }
                     Err(code) => reply(response(code, &[])),
@@ -229,14 +242,10 @@ impl Session {
         }
     }
 
-    /// The next packet of the response being sent: application parameters first, then body.
+    /// The next packet of the response being sent: its other headers first, then body.
     fn next_part(&mut self) -> Vec<u8> {
-        let Some((body, params)) = self.pending.as_mut() else { return response(OK, &[]) };
-        let mut headers = Vec::new();
-        if !params.is_empty() {
-            headers.extend(header_bytes(H_APP_PARAMS, params));
-            params.clear();
-        }
+        let Some((body, first)) = self.pending.as_mut() else { return response(OK, &[]) };
+        let mut headers = std::mem::take(first);
         let room = self.max_out.saturating_sub(3 + headers.len() + 3).max(1);
         if body.len() > room {
             let part: Vec<u8> = body.drain(..room).collect();
@@ -423,7 +432,7 @@ fn header_bytes(id: u8, value: &[u8]) -> Vec<u8> {
     h
 }
 
-fn header_u32(id: u8, value: u32) -> Vec<u8> {
+pub fn header_u32(id: u8, value: u32) -> Vec<u8> {
     let mut h = vec![id];
     h.extend_from_slice(&value.to_be_bytes());
     h
@@ -455,7 +464,7 @@ fn parse_headers(mut d: &[u8]) -> Option<Vec<(u8, Vec<u8>)>> {
 }
 
 /// A Name header: UTF-16 big-endian, null-terminated.
-fn unicode(v: &[u8]) -> String {
+pub fn unicode(v: &[u8]) -> String {
     let units: Vec<u16> = v.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).take_while(|&u| u != 0).collect();
     String::from_utf16_lossy(&units)
 }
@@ -617,6 +626,41 @@ mod tests {
         assert_eq!(listing_name(&card("N:;;\r\nFN:Ann")), "Ann");
         assert_eq!(listing_name(&card("N:;;")), "123");
         assert_eq!(listing_name(&format!("{encoded}=41=")), "A");
+    }
+
+    #[tokio::test]
+    async fn serves_cover_art() {
+        let jpeg: Vec<u8> = (0..2000u32).map(|i| i as u8).collect();
+        let handle = cover::tests::add(jpeg.clone());
+        let mut s = Session::for_covers(300);
+        let mut rest = vec![0x10, 0x00, 0xff, 0xff];
+        rest.extend(header_bytes(H_TARGET, &TARGET));
+        assert_eq!(s.handle(&packet(CONNECT, &rest)).await.packet[0], NOT_ACCEPTABLE);
+        rest.truncate(4);
+        rest.extend(header_bytes(H_TARGET, &cover::TARGET));
+        assert_eq!(s.handle(&packet(CONNECT, &rest)).await.packet[0], OK);
+
+        let request = |kind: &str, handle: &str| {
+            let mut h = type_header(kind);
+            let mut img = name_header(handle);
+            img[0] = 0x30; // Img-Handle: written like a name
+            h.extend(img);
+            h
+        };
+        for kind in ["x-bt/img-thm", "x-bt/img-img"] {
+            assert_eq!(get(&mut s, &request(kind, &handle)).await, (OK, jpeg.clone(), vec![]));
+        }
+        // No packet is larger than the link carries, and the first gives the length.
+        let first = s.handle(&packet(GET | FINAL, &request("x-bt/img-thm", &handle))).await.packet;
+        assert_eq!((first[0], first.len()), (CONTINUE, 300));
+        assert_eq!(first[3..8], [0xc3, 0, 0, 0x07, 0xd0]);
+        s.handle(&packet(ABORT, &[])).await;
+
+        let (code, xml, _) = get(&mut s, &request("x-bt/img-properties", &handle)).await;
+        assert_eq!(code, OK);
+        assert!(String::from_utf8(xml).unwrap().contains("size=\"2000\""));
+        assert_eq!(get(&mut s, &request("x-bt/img-thm", "nope")).await.0, NOT_FOUND);
+        assert_eq!(get(&mut s, &request("x-bt/phonebook", &handle)).await.0, BAD_REQUEST);
     }
 
     #[tokio::test]

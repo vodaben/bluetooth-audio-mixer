@@ -10,7 +10,7 @@ readme = "README.md"
 anyhow = "1.0.105"
 axum = "0.8.9"
 base64 = "0.23.1"
-bluer = { version = "0.17.4", features = ["bluetoothd", "rfcomm"] }
+bluer = { version = "0.17.4", features = ["bluetoothd", "l2cap", "rfcomm"] }
 dbus = "0.9.12"
 dbus-crossroads = "0.5.3"
 dbus-tokio = "0.7.6"
