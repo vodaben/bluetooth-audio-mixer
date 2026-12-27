@@ -71,6 +71,7 @@
   .pick { display: grid; grid-template-columns: max-content 1fr; gap: 8px 12px; align-items: center; margin: 4px 0 10px; }
   #forwarded .kv { border-top: 1px solid var(--line); margin-top: 8px; }
   .subhead { margin: 14px 0 4px; padding-top: 12px; border-top: 1px solid var(--line); font-size: 14px; font-weight: 620; }
+  a { color: var(--accent); }
   .err { color: var(--bad); font-size: 12.5px; margin-top: 6px; }
   .track { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .track .meta { margin-left: 2px; }
@@ -178,8 +179,8 @@
   </details>
 
   <details class="card" id="card-system">
-    <summary><h2>🖥️ System</h2><span class="sum" id="sum-system"></span></summary>
-    <div class="body"><div id="system"><div class="empty">Loading…</div></div></div>
+    <summary><h2>🖥️ System</h2><span class="badge out" id="sum-update" hidden></span><span class="sum" id="sum-system"></span></summary>
+    <div class="body"><div id="update"></div><div id="system"><div class="empty">Loading…</div></div></div>
   </details>
 </main>
 <div id="toast"></div>
@@ -263,6 +264,21 @@ function render(s) {
          <div class="btns">${[["Previous", "⏮"], ["Play", "▶"], ["Pause", "⏸"], ["Stop", "⏹"], ["Next", "⏭"]]
            .map(([c, i]) => `<button data-act="media/${c}" title="${c}">${i}</button>`).join("")}</div></div>`
     : "";
+
+  // Updates
+  const u = s.update;
+  $("sum-update").hidden = !u.available;
+  $("sum-update").textContent = `Update available: ${u.latest}`;
+  $("update").innerHTML = `<div class="row"><div class="grow">
+      <div class="name">${u.available ? `Update available: ${esc(u.latest)}` : `Mixer v${esc(u.current)}`}</div>
+      <div class="meta">${u.available ? `Installed: v${esc(u.current)} · <a href="${esc(u.url)}" target="_blank" rel="noopener">Release notes</a> · ` : u.latest && !u.error ? "Up to date · " : ""}${
+        u.checked_ago == null ? "Not checked for updates yet" : `Last checked ${dur(u.checked_ago)} ago`}</div>
+      ${u.available && !u.can_install ? `<div class="meta">This install can't update itself: download the release and run its deploy script.</div>` : ""}
+      ${u.error ? `<div class="err">Couldn't check for updates: ${esc(u.error)}</div>` : ""}
+      ${u.outdated_settings.length ? `<div class="err">These settings files differ from the ones for this version: ${esc(u.outdated_settings.join(", "))}. Run this version's deploy script to update them.</div>` : ""}
+    </div><div class="btns">${u.available && u.can_install
+      ? `<button class="primary" data-act="update" data-confirm="Install ${esc(u.latest)} and restart the mixer? Music may stop for a few seconds."${u.installing ? " disabled" : ""}>${u.installing ? "Updating…" : "Update now"}</button>` : ""}
+      <button data-act="update/check"${u.installing ? " disabled" : ""}>Check now</button></div></div>`;
 
   // Output codec: Auto, or one the speaker offers
   const card = out && s.mixer.cards.find((c) => c.addr === out.addr);
@@ -456,7 +472,7 @@ document.addEventListener("click", (e) => {
   if (b.dataset.confirm && !confirm(b.dataset.confirm)) return;
   const act = b.dataset.act;
   if (/\/(pair|output|connect)$/.test(act)) toast("Working… this can take up to 30 seconds", "info");
-  post("/api/" + act, null, b).then((j) => { if (j.sent) toast(j.sent[0].toUpperCase() + j.sent.slice(1), "info"); }).catch(() => {});
+  post("/api/" + act, null, b).then((j) => { if (j.restarting) waitForRestart(); if (j.sent) toast(j.sent[0].toUpperCase() + j.sent.slice(1), "info"); }).catch(() => {});
 });
 
 for (const form of document.querySelectorAll("form.nameform")) {
