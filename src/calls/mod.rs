@@ -319,6 +319,15 @@ pub fn audio_active() -> bool {
     RELAY.get().is_some_and(|r| r.st.lock().unwrap().audio.is_some())
 }
 
+/// The phone has a call (active, ringing, dialling or held) that a restart would cut off from the car.
+pub fn in_call() -> bool {
+    RELAY.get().is_some_and(|r| {
+        let st = r.st.lock().unwrap();
+        st.audio.is_some()
+            || st.phone.as_ref().is_some_and(|p| ["call", "callsetup", "callheld"].iter().any(|i| p.ind(i) > 0))
+    })
+}
+
 pub fn status() -> Value {
     let Some(r) = RELAY.get() else { return json!({ "enabled": false }) };
     let st = r.st.lock().unwrap();

@@ -10,7 +10,7 @@ It is a single Rust binary with the web page built in. It talks to BlueZ over D-
 
 ## Features
 
-- **Mixing.** Any number of phones stream at once. Each gets its own volume slider; the output's volume is the master.
+- **Mixing.** Any number of phones stream at once. Each gets its own volume slider; the output's volume is the master. A phone's volume is set to 100% within about 10 seconds of its first playing after it connects; change it after that and it stays until the phone reconnects or the mixer restarts.
 - **Music first.** PipeWire offers only A2DP, so by default phones keep calls on the handset.
 - **Calls through the car (experimental, off by default).** With `BAM_CALL_RELAY=1`, the **Primary phone** rings in the car, its calls use the car's speakers and mic, and the car can answer, hang up and dial. The mixer relays the hands-free profile itself and copies the call's voice unchanged (wideband when both ends allow). See [docs/calls.md](docs/calls.md).
 - **Track info on the car's display.** The mixer passes what the phones are playing (title, artist, album, from AVRCP) on to the output. With several phones, each field lists every phone's value separated by ` | `: playing phones first, then by phone name, then by address. A phone that sends no title is left out. The car's play, pause, stop and skip buttons always go to the **Primary phone**, even when another phone is playing, and the car is told that phone's status (playing, paused or stopped). With no primary phone chosen, or while it sends no track info, the car is told music is playing when any phone is.
@@ -30,7 +30,7 @@ Each section is a card you can collapse; the header of each shows a one-line sta
 | **Phones** | **Pair a new phone** opens the pairing window and shows the pairing code. Set the discoverable name. **Codec** offers phones AAC or SBC, or SBC only for less delay; changing it restarts WirePlumber, and SBC only applies to the output link too. aptX HD is never offered, on either link: Android phones pick it and then play no sound. Phones are listed in a call first, then playing, streaming, connected and the rest, by name within each. Trust, disconnect or remove phones. **Contacts for the car** picks the phone whose contacts and recent calls the car gets. **Primary phone** picks the phone whose calls go through the car and that gets the car's media buttons, and shows the call status. |
 | **Mixer** | Master volume, plus volume and mute for each phone stream, with the codec in use and what the phone is playing (title, artist, album and app, as the phone sends them over AVRCP). |
 | **Advanced** | Choose which adapter faces the phones and which faces the speaker, or swap them. Saving restarts the mixer. |
-| **System** | Each adapter's hardware, state and audio profiles; BlueZ, PipeWire and WirePlumber versions; host OS, kernel and uptime. |
+| **System** | Shows when a newer release is out, and installs it with **Update now** (see [Updating](#updating)). Each adapter's hardware, state and audio profiles; BlueZ, PipeWire and WirePlumber versions; host OS, kernel and uptime. |
 
 ## Requirements
 
@@ -151,6 +151,22 @@ The env file starts as a copy of `deploy/env.example`, which has placeholder ada
 
 You can switch adapters later in **Advanced** without editing the env file.
 
+### Updating
+
+The mixer asks GitHub once a day for the newest release, and the **System** card shows when there is one. **Check now** asks right away. Both need `curl` on the host.
+
+- **User install (option A).** **Update now** downloads the release, checks its checksum and that it runs on this machine, replaces `~/.local/bin/bluetooth-audio-mixer` and restarts. Music may stop for a few seconds; it won't start during a call through the car. If anything fails before the replacement, the installed version keeps running.
+- **System install (option B).** The service can't change its own program, so it only tells you. Unpack the release and run `deploy/deploy.sh` again.
+
+**Update now** replaces only the program. If the service file or the PipeWire and WirePlumber drop-ins differ from the new version's, the card says so: unpack the release and run `deploy/deploy-ubuntu.sh`.
+
+The previous program is kept. To go back to it:
+
+```bash
+mv ~/.local/bin/bluetooth-audio-mixer.old ~/.local/bin/bluetooth-audio-mixer
+systemctl --user restart bluetooth-audio-mixer
+```
+
 ## Using it
 
 ### Music
@@ -246,6 +262,8 @@ The web UI uses a small JSON API, which you can script against. Every request ne
 | `GET /api/system` | Adapter hardware and profiles, software versions, host details |
 | `GET /api/calls` | The phone chosen for calls, and the relay's status: car and phone links, call state, voice, recent events |
 | `POST /api/calls` | `{"phone": MAC \| null}` chooses the phone whose calls go through the car |
+| `POST /api/update/check` | Ask GitHub for the newest release now; `GET /api/state` has the result under `update` |
+| `POST /api/update` | Install the newest release found and restart |
 | `GET /api/adapters` | All adapters and which ones are in use |
 | `POST /api/adapters` | `{"phone": MAC, "speaker": MAC}` saves the choice and restarts; both `null` goes back to the env file |
 | `POST /api/pair-window`, `/api/pair-window/close` | Open or close the pairing window |
@@ -266,6 +284,7 @@ The web UI uses a small JSON API, which you can script against. Every request ne
 - POST requests need an `X-Requested-With` header, which blocks cross-site form posts.
 - New phones can pair only while the pairing window is open. The output adapter accepts pairing only while you pair a speaker from the UI or while the car pairing window is open. During the window, pairing is accepted automatically, so compare the code shown in the UI with the one on the phone.
 - Bluetooth device names are untrusted input, and the UI escapes everything it shows.
+- **Update now** trusts this repository's GitHub releases. The checksum comes from the same release, so it catches damaged downloads, not a compromised GitHub account.
 - The env file holds the password, so the deploy scripts make it readable only by the service user.
 
 ## Troubleshooting
@@ -302,6 +321,7 @@ src/calls/           calls through the car: hands-free relay, voice links (SCO)
 src/contacts.rs      contacts and recent calls from a chosen phone, for the car
 src/pbap.rs          serves the car that copy (phonebook server)
 src/cover.rs         cover art, from the phones to the car
+src/update.rs        checks GitHub for releases and installs them
 static/index.html    the web UI, built into the binary
 deploy/              build and deploy scripts, systemd units, host setup, env example
 deploy/user-config/  PipeWire and WirePlumber drop-ins

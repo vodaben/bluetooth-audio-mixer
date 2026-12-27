@@ -43,6 +43,7 @@ mod cover;
 mod forward;
 mod pbap;
 mod playing;
+mod update;
 
 const INDEX_HTML: &str = include_str!("../static/index.html");
 const A2DP_SINK: Uuid = Uuid::from_u128(0x0000110b_0000_1000_8000_00805f9b34fb);
@@ -165,6 +166,8 @@ struct Runtime {
     codec_tried: Option<(Address, String, Instant)>,
     /// Devices connected without their music link: since when, and when we last asked for it.
     no_music: HashMap<Address, (Instant, Option<Instant>)>,
+    /// Connected phones whose stream was already set to full volume; later changes are the user's.
+    full_volume: HashSet<Address>,
 }
 
 /// Write the settings so a power cut mid-save leaves either the old file or the new one, never
@@ -615,6 +618,20 @@ impl App {
         for a in missing {
             self.ensure_music_link(&self.phone, a, A2DP_SOURCE, "phone").await;
         }
+        let due = {
+            let mut rt = self.rt.lock().await;
+            rt.full_volume.retain(|a| phones.contains(a));
+            full_volume_due(&phones, &mixer.streams, &rt.full_volume)
+        };
+        for (a, id) in due {
+            match run("wpctl", &["set-volume", &id.to_string(), "1.0"]).await {
+                Ok(_) => {
+                    info!("phone {a}: volume -> 100%");
+                    self.rt.lock().await.full_volume.insert(a);
+                }
+                Err(e) => warn!("phone {a}: volume: {e:#}"),
+            }
+        }
     }
 
     async fn ensure_output_codec(&self, addr: Address, now: bool) -> Result<()> {
@@ -963,6 +980,19 @@ fn missing_music(phones: &[Address], pw_devices: &[String]) -> Vec<Address> {
     phones.iter().copied().filter(|a| !pw_devices.contains(&a.to_string())).collect()
 }
 
+/// The phone streams to set to full volume: the first of each connection. Going by phone, not by
+/// stream, because PipeWire makes a new stream each time a phone resumes playing.
+fn full_volume_due(phones: &[Address], streams: &[Node], done: &HashSet<Address>) -> Vec<(Address, u64)> {
+    phones
+        .iter()
+        .filter(|a| !done.contains(a))
+        .filter_map(|&a| {
+            let prefix = format!("bluez_input.{}", mac_key(a));
+            Some((a, streams.iter().find(|n| n.name.starts_with(&prefix))?.id))
+        })
+        .collect()
+}
+
 /// A Bluetooth output as PipeWire sees it (a "card"), and the A2DP codecs it can switch between.
 #[derive(Serialize, Clone)]
 struct Card {
@@ -1002,9 +1032,13 @@ fn profile_codec(p: &Value) -> Option<(String, String)> {
 const RUN_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
 async fn run(cmd: &str, args: &[&str]) -> Result<Vec<u8>> {
-    let out = tokio::time::timeout(RUN_LIMIT, Command::new(cmd).args(args).kill_on_drop(true).output())
+    run_for(RUN_LIMIT, cmd, args).await
+}
+
+async fn run_for(limit: Duration, cmd: &str, args: &[&str]) -> Result<Vec<u8>> {
+    let out = tokio::time::timeout(limit, Command::new(cmd).args(args).kill_on_drop(true).output())
         .await
-        .map_err(|_| anyhow!("{cmd} didn't finish within {} s", RUN_LIMIT.as_secs()))?
+        .map_err(|_| anyhow!("{cmd} didn't finish within {} s", limit.as_secs()))?
         .with_context(|| format!("running {cmd}"))?;
     if !out.status.success() {
         return Err(anyhow!("{cmd} failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
@@ -1340,11 +1374,26 @@ async fn api_adapters_set(State(app): State<Arc<App>>, Json(b): Json<AdaptersBod
     }
     app.save().await;
     info!("adapter choice changed; restarting");
+    restart()
+}
+
+fn restart() -> ApiResult {
     tokio::spawn(async {
         tokio::time::sleep(Duration::from_millis(500)).await; // let the response go out first
         std::process::exit(0); // Restart=always brings us back
     });
     Ok(Json(json!({ "ok": true, "restarting": true })))
+}
+
+async fn api_update_check() -> ApiResult {
+    update::check().await?;
+    ok()
+}
+
+/// Install the newest release found and restart into it.
+async fn api_update() -> ApiResult {
+    update::install().await?;
+    restart()
 }
 
 async fn api_system(State(app): State<Arc<App>>) -> ApiResult {
@@ -1520,6 +1569,7 @@ async fn api_state(State(app): State<Arc<App>>) -> ApiResult {
         "forwarded": forward::status(),
         "mixer": mixer,
         "mixer_error": mixer_error,
+        "update": update::status(),
         "output_codec": app.persisted.lock().await.output_codec,
         "phone_codecs": phone_codecs().await,
     })))
@@ -1814,6 +1864,11 @@ async fn pick_adapter(session: &Session, role: &str, saved: Option<&str>, env: O
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // The updater asks a downloaded program this before installing it.
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     // journald adds timestamps. BAM_DEBUG=1 also logs every AT command of the call relay.
     let debug = std::env::var("BAM_DEBUG").is_ok_and(|v| v == "1");
     let level = if debug { tracing::Level::DEBUG } else { tracing::Level::INFO };
@@ -1862,6 +1917,7 @@ async fn main() -> Result<()> {
     tokio::spawn(background(app.clone(), bluez));
     // Show the car or speaker what the phones are playing.
     forward::start(app.clone());
+    update::start();
     // The car reads the contacts copy from us. A failure leaves everything else working.
     if let Err(e) = pbap::start(app.clone()).await {
         error!("contacts for the car not served: {e:#}");
@@ -1887,6 +1943,8 @@ async fn main() -> Result<()> {
         .route("/api/scan/stop", post(api_scan_stop))
         .route("/api/name", post(api_name))
         .route("/api/system", get(api_system))
+        .route("/api/update", post(api_update))
+        .route("/api/update/check", post(api_update_check))
         .route("/api/calls", get(api_calls).post(api_calls_set))
         .route("/api/adapters", get(api_adapters).post(api_adapters_set))
         .route("/api/output/clear", post(api_output_clear))
@@ -1999,6 +2057,28 @@ mod tests {
         let pw = vec!["80:B9:89:64:DE:2A".to_string(), "4C:FC:AA:98:9D:F4".to_string()];
         assert_eq!(missing_music(&[a, b], &pw), vec![a]);
         assert_eq!(missing_music(&[b], &pw), Vec::<Address>::new());
+    }
+
+    #[test]
+    fn full_volume_once_per_connection() {
+        let a: Address = "B0:5A:44:DA:6F:F0".parse().unwrap();
+        let b: Address = "80:B9:89:64:DE:2A".parse().unwrap();
+        let node = |id, name: &str| Node {
+            id,
+            name: name.into(),
+            desc: String::new(),
+            class: "Stream/Output/Audio".into(),
+            codec: None,
+            volume: Some(0.4),
+            muted: false,
+            is_default: false,
+        };
+        let streams = [node(7, "some-player"), node(8, "bluez_input.B0_5A_44_DA_6F_F0.2")];
+        // b isn't streaming yet, so it stays due for later.
+        assert_eq!(full_volume_due(&[a, b], &streams, &HashSet::new()), vec![(a, 8)]);
+        // A new stream on the same connection keeps the volume the user chose.
+        let streams = [node(9, "bluez_input.B0_5A_44_DA_6F_F0.2")];
+        assert_eq!(full_volume_due(&[a, b], &streams, &HashSet::from([a])), vec![]);
     }
 
     #[test]

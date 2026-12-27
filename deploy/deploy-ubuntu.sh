@@ -22,9 +22,9 @@ cd "$(dirname "$0")/.."
 "${SSH[@]}" "$HOST" "bash -s -- '${CALLS:-}'" <<'REMOTE'
 set -euo pipefail
 CALLS="${1:-}"
-# Packages: PipeWire with Bluetooth, rtkit (real-time audio threads), and obexd for contacts.
+# Packages: PipeWire with Bluetooth, rtkit (real-time audio threads), curl (updates), and obexd for contacts.
 # Installed with passwordless sudo; otherwise the deploy stops and says what to install.
-PKGS="pipewire pipewire-bin wireplumber libspa-0.2-bluetooth rtkit"
+PKGS="pipewire pipewire-bin wireplumber libspa-0.2-bluetooth rtkit curl"
 [ "$CALLS" = 1 ] && PKGS="$PKGS bluez-obexd"
 MISSING=
 for p in $PKGS; do
