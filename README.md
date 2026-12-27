@@ -13,7 +13,7 @@ It is a single Rust binary with the web page built in. It talks to BlueZ over D-
 - **Mixing.** Any number of phones stream at once. Each gets its own volume slider; the output's volume is the master.
 - **Music first.** PipeWire offers only A2DP, so by default phones keep calls on the handset.
 - **Calls through the car (experimental, off by default).** With `BAM_CALL_RELAY=1`, the **Primary phone** rings in the car, its calls use the car's speakers and mic, and the car can answer, hang up and dial. The mixer relays the hands-free profile itself and copies the call's voice unchanged (wideband when both ends allow). See [docs/calls.md](docs/calls.md).
-- **Track info on the car's display.** The mixer passes what the phones are playing (title, artist, album, from AVRCP) on to the output. With several phones, each field lists every phone's value separated by ` | `: playing phones first, then by phone name, then by address. A phone that sends no title is left out. The car's play, pause, stop and skip buttons go to the playing phone (the first in that order, if several are), or to the **Primary phone** when none is.
+- **Track info on the car's display.** The mixer passes what the phones are playing (title, artist, album, from AVRCP) on to the output. With several phones, each field lists every phone's value separated by ` | `: playing phones first, then by phone name, then by address. A phone that sends no title is left out. The car's play, pause, stop and skip buttons always go to the **Primary phone**, even when another phone is playing, and the car is told that phone's status (playing, paused or stopped). With no primary phone chosen, or while it sends no track info, the car is told music is playing when any phone is.
 - **Speakers or car stereos.** The mixer connects out to a speaker. A car stereo can also find it and pair with it the way it pairs with a phone.
 - **Pairing on demand.** The phone adapter is discoverable only during a 2-minute pairing window you open from the UI, and it shows the pairing code to compare with the phone.
 - **Keeps everything connected.** It keeps trying every paired output (speaker or car stereo) until one connects; the first one that connects becomes the output and the default. It also reaches out to every paired phone that isn't connected, each with its own backoff (30 s up to 10 min) so phones out of range aren't paged constantly. A device you disconnect from the UI is left alone until it connects again, or you connect it or choose it as the output.
@@ -27,7 +27,7 @@ Each section is a card you can collapse; the header of each shows a one-line sta
 | Card | What it does |
 |---|---|
 | **Output** | The current speaker or car stereo, its codec and connection state. Connect, disconnect or unset it (unsetting also disconnects it). **Codec** picks the codec for the output link from the ones the speaker offers (SBC has the least delay, AAC usually sounds a little better), or Auto. **Let a car find the mixer** opens a pairing window on the output adapter. Rename the output adapter (the name the speaker or car sees). **Track info on the output** previews the track info the mixer sends the output, with buttons that press the car's media buttons, to test where they go. **Add an output** scans on the output adapter and lists what it finds by name: pair, connect, **Use as output**, or unpair. |
-| **Phones** | **Pair a new phone** opens the pairing window and shows the pairing code. Set the discoverable name. **Codec** offers phones AAC or SBC, or SBC only for less delay; changing it restarts WirePlumber, and SBC only applies to the output link too. aptX HD is never offered, on either link: Android phones pick it and then play no sound. Phones are listed in a call first, then playing, streaming, connected and the rest, by name within each. Trust, disconnect or remove phones. **Contacts for the car** picks the phone whose contacts and recent calls the car gets. **Primary phone** picks the phone whose calls go through the car and that gets the car's media buttons when no phone is playing, and shows the call status. |
+| **Phones** | **Pair a new phone** opens the pairing window and shows the pairing code. Set the discoverable name. **Codec** offers phones AAC or SBC, or SBC only for less delay; changing it restarts WirePlumber, and SBC only applies to the output link too. aptX HD is never offered, on either link: Android phones pick it and then play no sound. Phones are listed in a call first, then playing, streaming, connected and the rest, by name within each. Trust, disconnect or remove phones. **Contacts for the car** picks the phone whose contacts and recent calls the car gets. **Primary phone** picks the phone whose calls go through the car and that gets the car's media buttons, and shows the call status. |
 | **Mixer** | Master volume, plus volume and mute for each phone stream, with the codec in use and what the phone is playing (title, artist, album and app, as the phone sends them over AVRCP). |
 | **Advanced** | Choose which adapter faces the phones and which faces the speaker, or swap them. Saving restarts the mixer. |
 | **System** | Each adapter's hardware, state and audio profiles; BlueZ, PipeWire and WirePlumber versions; host OS, kernel and uptime. |
@@ -178,7 +178,7 @@ If that makes the car see it, please open an issue: the mixer could set this its
 
 Once the car is the output, its display shows what the phones are playing, and its play, pause and skip buttons control a phone:
 
-1. In **Phones**, choose the **Primary phone**. The car's buttons go to the playing phone, or to this one when none is playing.
+1. In **Phones**, choose the **Primary phone**. The car's buttons always go to this phone, even when another one is playing, and the car shows this phone's status: it can say paused while another phone plays.
 2. Play something on a phone. **Track info on the output**, in **Output**, shows exactly what the car is sent.
 3. Press the buttons under it to test where the car's buttons go: a message names the phone that got the command.
 
@@ -215,7 +215,7 @@ These live in the state file and are reapplied when the service starts.
 | `name` | Phones | Phone adapter's discoverable name. Empty means the host's name. |
 | `output_name` | Output | Output adapter's name |
 | `contacts_phone` | Phones | MAC of the phone whose contacts the car gets |
-| `calls_phone` | Phones | MAC of the **Primary phone**: its calls go through the car, and it gets the car's media buttons when no phone is playing |
+| `calls_phone` | Phones | MAC of the **Primary phone**: its calls go through the car, and it gets the car's media buttons |
 | `phone_adapter`, `speaker_adapter` | Advanced | Adapter choice. Overrides the env file; if a saved adapter is missing, the env file is used. |
 
 ## HTTP API
@@ -271,7 +271,7 @@ wpctl status                                    # PipeWire graph, run as the aud
 | The car says pairing failed | If it asked for a PIN, set the PIN next to **Let a car find the mixer** to the one the car expects, and try again. |
 | No Bluetooth option on the phone during a call | Calls go through the car only while the car is connected and only for the **Primary phone**: the mixer has no speaker or mic of its own. Check the status under **Primary phone** says *Ready*. |
 | The car shows no track info | Check **Track info on the output** shows the track. If it does, skip a track once: some cars only refresh on a new track. If it shows an error, check the log. |
-| The car's buttons do nothing | With no phone playing, they go to the **Primary phone**: choose one, and check it is connected. Use the test buttons in **Output** to see where they go. |
+| The car's buttons do nothing | They always go to the **Primary phone**: choose one, and check it is connected. Use the test buttons in **Output** to see where they go. |
 
 ## Project layout
 

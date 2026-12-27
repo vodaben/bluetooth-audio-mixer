@@ -141,7 +141,7 @@
     </div>
     <div class="meta" id="contacts-status"></div>
     <div class="bar" style="margin-top: 10px">
-      <label class="meta" for="calls-phone" title="Its calls go through the car. The car's play and skip buttons go to it when no phone is playing.">Primary phone</label>
+      <label class="meta" for="calls-phone" title="Its calls go through the car. The car's play and skip buttons always go to it.">Primary phone</label>
       <select id="calls-phone"></select>
     </div>
     <div class="meta" id="calls-status"></div>
@@ -259,7 +259,7 @@ function render(s) {
            ["Title", fw.now.title], ["Artist", fw.now.artist], ["Album", fw.now.album]]
         : [["Status", "Nothing playing"]])
       + (fw.error ? `<div class="err">Not sent to the output: ${esc(fw.error)}</div>` : "")
-      + `<div class="bar" style="margin-top: 4px"><span class="meta" title="Sends what the car's buttons send: to the playing phone, or to the primary phone when none is playing">Test the car's buttons</span>
+      + `<div class="bar" style="margin-top: 4px"><span class="meta" title="Sends what the car's buttons send, to the primary phone">Test the car's buttons</span>
          <div class="btns">${[["Previous", "⏮"], ["Play", "▶"], ["Pause", "⏸"], ["Stop", "⏹"], ["Next", "⏭"]]
            .map(([c, i]) => `<button data-act="media/${c}" title="${c}">${i}</button>`).join("")}</div></div>`
     : "";
@@ -359,7 +359,7 @@ function render(s) {
     : st.synced_at ? `The car gets ${st.contacts} contacts and ${st.calls} recent calls, copied ${new Date(st.synced_at * 1000).toLocaleString()}.`
     : "Copies when the phone connects.";
 
-  // Primary phone: calls through the car, and the car's buttons when no phone is playing
+  // Primary phone: calls through the car, and the car's buttons
   const ks = $("calls-phone"), k = s.calls || {}, r = k.relay || {};
   if (document.activeElement !== ks) {
     ks.innerHTML = `<option value="">None (calls stay on the phones)</option>` + s.phones
@@ -369,7 +369,7 @@ function render(s) {
   const phoneName = (a) => { const d = s.phones.find((p) => p.addr === a); return d ? (d.alias || d.name || a) : a; };
   const mmss = (t) => `${Math.floor(t / 60)}:${String(t % 60).padStart(2, "0")}`;
   const ph = r.phone, car = r.car, au = r.audio;
-  $("calls-status").textContent = !r.enabled ? "Calls through the car are off (set BAM_CALL_RELAY=1 in the env file and restart the mixer). The primary phone still gets the car's buttons when no phone is playing."
+  $("calls-status").textContent = !r.enabled ? "Calls through the car are off (set BAM_CALL_RELAY=1 in the env file and restart the mixer). The primary phone still gets the car's buttons."
     : r.error && !car ? `Not working: ${r.error}`
     : !k.phone ? "No phone chosen: calls stay on the phones."
     : !car ? "Waiting for the car's hands-free link. It connects when the car connects to the mixer."
