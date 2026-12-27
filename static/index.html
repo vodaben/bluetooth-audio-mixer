@@ -527,7 +527,9 @@ document.addEventListener("input", (e) => {
   clearTimeout(volTimer);
   volTimer = setTimeout(() => post(`/api/node/${r.dataset.vol}/volume`, { volume: r.value / 100 }).catch(() => {}), 120);
 });
-document.addEventListener("change", (e) => { if (e.target.closest("input[data-vol]")) setTimeout(() => (dragging = false), 400); });
+// A slider let go where it started sends no "change", so pointer releases end the drag too.
+for (const ev of ["change", "pointerup", "pointercancel"])
+  document.addEventListener(ev, () => { if (dragging) setTimeout(() => (dragging = false), 400); });
 
 // System info: fetched on its own, only while the card is open
 const dur = (s) => s == null ? "—" : s >= 86400 ? `${Math.floor(s / 86400)}d ${Math.floor(s % 86400 / 3600)}h`
