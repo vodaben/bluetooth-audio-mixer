@@ -186,9 +186,9 @@ Some cars only refresh track info when the track changes, so skip a track once i
 
 ### Cover art (optional, experimental)
 
-The mixer can also pass on the cover of the first track listed on the car's display. **This hasn't been tested with a real phone and car yet.** It needs:
+The mixer can also pass on the cover of the first track listed on the car's display. Tested with an iPhone and a Tesla Model S, not yet with an Android phone. It needs:
 
-- **A car that fetches cover art over Bluetooth** (AVRCP 1.6). Many don't, or look covers up online instead. With the car connected, check on the host: `sdptool records <car's address>` must list an *AV Remote* record with *Version: 0x0106* or later.
+- **A car that fetches cover art over Bluetooth** (AVRCP 1.6). Many don't, or look covers up online instead. With the car connected, check on the host: `sudo sdptool -i <hciN of the output adapter> search --bdaddr <car's address> --tree 0x110e` must show a *RemoteControl* profile with *Version (Integer) : 0x106* or later.
 - **A phone that offers it.** Android phones may need AVRCP 1.6 chosen in the developer options.
 - **`obexd` running,** as for contacts: see [docs/calls.md](docs/calls.md).
 - **A patched BlueZ.** BlueZ can't offer cover art to a car. This builds your distribution's own BlueZ with [a small patch](deploy/bluez-cover-art.patch) and runs that `bluetoothd` instead. Copy `patch-bluez.sh` and `bluez-cover-art.patch` from `deploy/` to the host, then:
@@ -200,7 +200,7 @@ The mixer can also pass on the cover of the first track listed on the car's disp
 
   **Run it again after every BlueZ update.** Until then the old build keeps running, without the update's security fixes.
 
-Then unpair the car and phones and pair them again: they may remember what the mixer offered before. The log says `cover art: the car … connected` once the car asks for covers. Covers are 200×200 pixels, and appear a few seconds after the track changes.
+Then disconnect the car and connect it again. The log says `cover art: the car … connected` once the car is ready to ask for covers. If it doesn't, unpair the car and phones and pair them again: they may remember what the mixer offered before. If covers stop after the mixer restarts, reconnect the car. Covers are 200×200 pixels, and appear a few seconds after the track changes.
 
 ## Configuration
 
