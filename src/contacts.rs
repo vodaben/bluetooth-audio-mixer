@@ -17,9 +17,9 @@ use dbus::{
     Path as DPath,
 };
 
-const OBEX: &str = "org.bluez.obex";
-const OBEX_PATH: &str = "/org/bluez/obex";
-const IF_CLIENT: &str = "org.bluez.obex.Client1";
+pub const OBEX: &str = "org.bluez.obex";
+pub const OBEX_PATH: &str = "/org/bluez/obex";
+pub const IF_CLIENT: &str = "org.bluez.obex.Client1";
 const IF_PBAP: &str = "org.bluez.obex.PhonebookAccess1";
 const IF_TRANSFER: &str = "org.bluez.obex.Transfer1";
 /// PBAP server (PSE) service class.
@@ -127,7 +127,7 @@ pub async fn tick(app: &Arc<App>, now: bool) {
     });
 }
 
-async fn session_bus() -> Result<Arc<SyncConnection>> {
+pub async fn session_bus() -> Result<Arc<SyncConnection>> {
     if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
         return Err(anyhow!("no session bus (DBUS_SESSION_BUS_ADDRESS); obexd runs there"));
     }
@@ -221,24 +221,29 @@ async fn pull(pb: &Proxy<'_, Arc<SyncConnection>>, conn: &Arc<SyncConnection>, f
     let file = tmp.join(format!("{folder}.download.vcf"));
     let (transfer, _): (DPath<'static>, PropMap) =
         pb.method_call(IF_PBAP, "PullAll", (file.to_string_lossy().to_string(), PropMap::new())).await.context("PullAll")?;
+    finish(conn, transfer, TRANSFER_TIMEOUT).await?;
+    let text = tokio::fs::read_to_string(&file).await.context("reading the downloaded vCards")?;
+    let _ = tokio::fs::remove_file(&file).await;
+    Ok(split_vcards(&text))
+}
+
+/// Wait for an obexd transfer to end.
+pub async fn finish(conn: &Arc<SyncConnection>, transfer: DPath<'static>, timeout: Duration) -> Result<()> {
     let t = Proxy::new(OBEX, transfer, Duration::from_secs(10), conn.clone());
     let start = Instant::now();
     loop {
         tokio::time::sleep(Duration::from_millis(300)).await;
         // The transfer object goes away once it completes.
         match t.get::<String>(IF_TRANSFER, "Status").await {
-            Ok(s) if s == "complete" => break,
+            Ok(s) if s == "complete" => return Ok(()),
             Ok(s) if s == "error" => return Err(anyhow!("transfer failed")),
             Ok(_) => {}
-            Err(_) => break,
+            Err(_) => return Ok(()),
         }
-        if start.elapsed() > TRANSFER_TIMEOUT {
+        if start.elapsed() > timeout {
             return Err(anyhow!("transfer timed out"));
         }
     }
-    let text = tokio::fs::read_to_string(&file).await.context("reading the downloaded vCards")?;
-    let _ = tokio::fs::remove_file(&file).await;
-    Ok(split_vcards(&text))
 }
 
 /// Split a vCard stream into cards, each ending with END:VCARD and CRLF line endings.

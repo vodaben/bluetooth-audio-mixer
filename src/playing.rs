@@ -23,6 +23,12 @@ pub struct Track {
     pub status: String,
     /// The player's name as the phone gives it, e.g. "Spotify" or "Music". Not every phone sends it.
     pub app: Option<String>,
+    /// The phone's handle for the cover, while a cover art session is open with it.
+    #[serde(skip)]
+    pub cover: Option<String>,
+    /// Where the phone serves cover art, if it does.
+    #[serde(skip)]
+    pub obex_port: Option<u16>,
 }
 
 static BUS: Mutex<Option<Arc<SyncConnection>>> = Mutex::const_new(None);
@@ -118,13 +124,14 @@ fn field(v: &dyn RefArg) -> Option<String> {
 }
 
 fn track(props: &PropMap) -> Option<Track> {
-    let (mut title, mut artist, mut album) = (None, None, None);
+    let (mut title, mut artist, mut album, mut cover) = (None, None, None, None);
     let mut it = inner(&*props.get("Track")?.0).as_iter()?;
     while let (Some(k), Some(v)) = (it.next(), it.next()) {
         match k.as_str() {
             Some("Title") => title = field(v),
             Some("Artist") => artist = field(v),
             Some("Album") => album = field(v),
+            Some("ImgHandle") => cover = string(v),
             _ => {}
         }
     }
@@ -134,6 +141,8 @@ fn track(props: &PropMap) -> Option<Track> {
         album,
         status: props.get("Status").and_then(|v| string(&*v.0)).unwrap_or_else(|| "stopped".into()),
         app: props.get("Name").and_then(|v| string(&*v.0)),
+        cover,
+        obex_port: props.get("ObexPort").and_then(|v| inner(&*v.0).as_u64()?.try_into().ok()),
     })
 }
 
@@ -157,7 +166,7 @@ mod tests {
     use super::*;
 
     fn t(title: &str, status: &str) -> Track {
-        Track { title: title.into(), artist: None, album: None, status: status.into(), app: None }
+        Track { title: title.into(), artist: None, album: None, status: status.into(), app: None, cover: None, obex_port: None }
     }
 
     #[test]
@@ -180,17 +189,27 @@ mod tests {
         meta.insert("Artist".into(), v(Box::new("Band".to_string())));
         meta.insert("Album".into(), v(Box::new(" ".to_string())));
         meta.insert("Duration".into(), v(Box::new(215_000u32)));
+        meta.insert("ImgHandle".into(), v(Box::new("0000042".to_string())));
         let mut props = PropMap::new();
         props.insert("Track".into(), v(Box::new(meta)));
         props.insert("Status".into(), v(Box::new("playing".to_string())));
         props.insert("Name".into(), v(Box::new("Music".to_string())));
+        props.insert("ObexPort".into(), v(Box::new(0x1021u16)));
         props.insert("Device".into(), v(Box::new(dbus::Path::from("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"))));
         let msg = dbus::Message::new_method_call("a.b", "/", "a.b", "c").unwrap().append1(props);
         let got: PropMap = msg.read1().unwrap();
         assert_eq!(string(&*got["Device"].0).and_then(|d| device_addr(&d, "hci0")), "AA:BB:CC:DD:EE:FF".parse().ok());
         assert_eq!(
             track(&got),
-            Some(Track { title: "Song".into(), artist: Some("Band".into()), album: None, status: "playing".into(), app: Some("Music".into()) })
+            Some(Track {
+                title: "Song".into(),
+                artist: Some("Band".into()),
+                album: None,
+                status: "playing".into(),
+                app: Some("Music".into()),
+                cover: Some("0000042".into()),
+                obex_port: Some(0x1021),
+            })
         );
 
         let mut untitled = PropMap::new();
