@@ -128,6 +128,13 @@ impl Phone {
     fn ind(&self, name: &str) -> u32 {
         self.ind.get(name).copied().unwrap_or(0)
     }
+
+    /// Whether this phone's voice link should be joined to the car's now: always, unless a call
+    /// only rings in. Then the link carries the phone's ring tone, and the car rings by itself.
+    /// An iPhone's voice typing opens the link without reporting any call.
+    fn voice_wanted(&self) -> bool {
+        self.ind("call") == 1 || self.ind("callsetup") != 1
+    }
 }
 
 /// The answer still owed to a command that timed out.
@@ -1060,12 +1067,8 @@ impl Relay {
         }
     }
 
-    /// Whether the phone's voice should reach the car now: a call is active, or an outgoing
-    /// call is being set up (so the ringing tone is heard). While a call only rings in, the
-    /// phone's voice link carries its ring tone, and the car rings by itself.
     fn voice_wanted(&self) -> bool {
-        let st = self.st.lock().unwrap();
-        st.phone.as_ref().is_some_and(|p| p.ind("call") == 1 || matches!(p.ind("callsetup"), 2 | 3))
+        self.st.lock().unwrap().phone.as_ref().is_some_and(Phone::voice_wanted)
     }
 
     async fn bridge(self: Arc<Self>, id: u64, phone: sco::Sco, codec: u8) {
@@ -1076,8 +1079,8 @@ impl Relay {
         }
         info!("calls: the phone's voice link is up (packet size limit {:?})", phone.mtu());
         // The phone's link is answered packet for packet from the start (silence for now): a
-        // link left unanswered gets dropped. First wait for the call itself (while it only
-        // rings in, the link carries the phone's ring tone), then open the car's link.
+        // link left unanswered gets dropped. While a call only rings in, wait for the answer
+        // (the link carries the phone's ring tone), then open the car's link.
         let wait_for_call = async {
             while !self.voice_wanted() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1207,6 +1210,33 @@ mod tests {
         let slot = tokio::sync::Mutex::new(None);
         assert!(send(&slot, &pending, &tx, "AT+CHUP").await.is_err());
         assert_eq!(send(&slot, &pending, &tx, "AT+VGS=9").await.unwrap(), vec!["OK".to_string()]);
+    }
+
+    #[test]
+    fn voice_waits_only_while_a_call_rings_in() {
+        let wanted = |call, callsetup| {
+            let ind = HashMap::from([("call".to_string(), call), ("callsetup".to_string(), callsetup)]);
+            let (tx, _) = mpsc::unbounded_channel();
+            Phone {
+                id: 1,
+                addr: Address::any(),
+                tx,
+                task: None,
+                features: 0,
+                names: Vec::new(),
+                ind,
+                slc: true,
+                offered: Vec::new(),
+                codec: MSBC,
+                caller: None,
+                pending: None,
+            }
+            .voice_wanted()
+        };
+        assert!(wanted(0, 0)); // voice typing: a voice link without a call
+        assert!(!wanted(0, 1)); // ringing in
+        assert!(wanted(0, 2) && wanted(0, 3)); // dialling, the other end ringing
+        assert!(wanted(1, 0) && wanted(1, 1)); // in a call, and with a second one waiting
     }
 
     #[test]
