@@ -10,9 +10,9 @@
 //! shows its name there, and one that sends no album shows its app's name, so the parts line up.
 //! The cover is the first listed phone's.
 //!
-//! The car's play, pause, stop and skip buttons go to the phone that is playing (the first in
-//! the same order, if several are), or to the primary phone (the one chosen for calls) when
-//! none is.
+//! The car's play, pause, stop and skip buttons always go to the primary phone (the one chosen
+//! for calls), even when another phone is playing. The status shown is that phone's too, so a car
+//! with one play/pause button sends the right one.
 
 use super::*;
 use dbus::{
@@ -79,7 +79,9 @@ fn rank(status: &str) -> u8 {
     }
 }
 
-pub fn compose(mut inputs: Vec<Input>) -> Forwarded {
+/// The status is the primary phone's. If none is chosen, or it sends no track, it is "Playing" when
+/// any phone is, so the car doesn't take the music for stopped.
+pub fn compose(mut inputs: Vec<Input>, primary: Option<Address>) -> Forwarded {
     inputs.sort_by(|a, b| {
         rank(&a.track.status)
             .cmp(&rank(&b.track.status))
@@ -87,7 +89,9 @@ pub fn compose(mut inputs: Vec<Input>) -> Forwarded {
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.addr.to_string().cmp(&b.addr.to_string()))
     });
-    let status = match inputs.iter().map(|i| rank(&i.track.status)).min() {
+    // Sorted by status, so the first is the most active phone.
+    let shown = inputs.iter().find(|i| Some(i.addr) == primary).or(inputs.first());
+    let status = match shown.map(|i| rank(&i.track.status)) {
         Some(0) => "Playing",
         Some(1) => "Paused",
         _ => "Stopped",
@@ -103,6 +107,11 @@ pub fn compose(mut inputs: Vec<Input>) -> Forwarded {
         // Only the first title's cover: another phone's wouldn't match it.
         cover: inputs.first().and_then(|i| i.cover.clone()),
     }
+}
+
+/// The phone chosen as the primary phone, if any.
+async fn primary(app: &App) -> Option<Address> {
+    app.persisted.lock().await.calls_phone.as_deref().and_then(|s| s.parse().ok())
 }
 
 /// The connected phones' tracks.
@@ -239,7 +248,7 @@ pub fn start(app: Arc<App>) {
         // None until the first try, so the first outcome is logged either way.
         let mut last_error: Option<Option<String>> = None;
         loop {
-            let f = compose(inputs(&app).await);
+            let f = compose(inputs(&app).await, primary(&app).await);
             let result = tick(&app, &now, &mut link, &f).await;
             let error = result.err().map(|e| format!("{e:#}"));
             if last_error.as_ref() != Some(&error) {
@@ -273,15 +282,10 @@ async fn tick(app: &Arc<App>, now: &Shared, link: &mut Link, f: &Forwarded) -> R
     Ok(())
 }
 
-/// Which phone player gets the car's buttons: the playing one (first by phone name, then
-/// address, if several are), else the primary phone's (playing, then paused, then any).
-fn target<'a>(players: &'a [playing::Player], names: &HashMap<Address, String>, primary: Option<Address>) -> Option<&'a playing::Player> {
-    let name = |p: &playing::Player| names.get(&p.addr).cloned().unwrap_or_default();
-    let playing = players.iter().filter(|p| rank(&p.status) == 0).min_by(|a, b| {
-        let (na, nb) = (name(a), name(b));
-        na.to_lowercase().cmp(&nb.to_lowercase()).then_with(|| na.cmp(&nb)).then_with(|| a.addr.to_string().cmp(&b.addr.to_string()))
-    });
-    playing.or_else(|| players.iter().filter(|p| Some(p.addr) == primary).min_by_key(|p| rank(&p.status)))
+/// Which phone player gets the car's buttons: always the primary phone's (playing, then paused,
+/// then any), whatever the other phones are doing.
+fn target(players: &[playing::Player], primary: Option<Address>) -> Option<&playing::Player> {
+    players.iter().filter(|p| Some(p.addr) == primary).min_by_key(|p| rank(&p.status))
 }
 
 /// The BlueZ `MediaPlayer1` method for a car button, given the target's status.
@@ -317,12 +321,12 @@ pub async fn press(app: &App, cmd: &str) -> Result<String> {
         .into_iter()
         .filter_map(|d| Some((d.addr.parse().ok()?, if d.alias.is_empty() { d.name.unwrap_or(d.addr) } else { d.alias })))
         .collect();
-    let primary = app.persisted.lock().await.calls_phone.as_deref().and_then(|s| s.parse().ok());
-    let Some(p) = target(&players, &names, primary) else {
+    let primary = primary(app).await;
+    let Some(p) = target(&players, primary) else {
         return Err(anyhow!(if primary.is_some() {
-            "no phone is playing, and the primary phone isn't connected"
+            "the primary phone isn't connected, or has no media player"
         } else {
-            "no phone is playing, and no primary phone is chosen"
+            "no primary phone is chosen"
         }));
     };
     let method = phone_command(cmd, &p.status);
@@ -360,20 +364,15 @@ mod tests {
     }
 
     #[test]
-    fn buttons_go_to_the_playing_phone_else_the_primary() {
-        let (a, b, c) = ("11:11:11:11:11:11", "22:22:22:22:22:22", "33:33:33:33:33:33");
-        let names: HashMap<Address, String> =
-            [(a, "zed"), (b, "Amy"), (c, "bob")].iter().map(|(k, v)| (k.parse().unwrap(), v.to_string())).collect();
+    fn buttons_always_go_to_the_primary_phone() {
+        let (a, c) = ("11:11:11:11:11:11", "33:33:33:33:33:33");
         let primary = Some(c.parse().unwrap());
-        // Several playing: first by name.
-        let ps = [player(a, 1, "playing"), player(b, 2, "playing"), player(c, 3, "paused")];
-        assert_eq!(target(&ps, &names, primary).unwrap().path, "/p2");
-        // None playing: the primary phone, its paused player before its stopped one.
-        let ps = [player(a, 1, "paused"), player(c, 3, "stopped"), player(c, 4, "paused")];
-        assert_eq!(target(&ps, &names, primary).unwrap().path, "/p4");
-        // None playing and no primary (or it isn't connected): nobody.
-        assert_eq!(target(&ps, &names, None), None);
-        assert_eq!(target(&ps[..1], &names, primary), None);
+        // Another phone playing doesn't matter. The primary's paused player goes before its stopped one.
+        let ps = [player(a, 1, "playing"), player(c, 3, "stopped"), player(c, 4, "paused")];
+        assert_eq!(target(&ps, primary).unwrap().path, "/p4");
+        // No primary, or it isn't connected: nobody, even with another phone playing.
+        assert_eq!(target(&ps, None), None);
+        assert_eq!(target(&ps[..1], primary), None);
     }
 
     #[test]
@@ -385,21 +384,37 @@ mod tests {
 
     #[test]
     fn nothing_playing() {
-        assert_eq!(compose(vec![]), Forwarded::default());
+        assert_eq!(compose(vec![], None), Forwarded::default());
         assert!(metadata(&Forwarded::default()).is_empty());
     }
 
     #[test]
     fn untitled_phone_counts_as_playing_but_is_not_listed() {
         let untitled = || input("Ann", "11:11:11:11:11:11", "", Some("Band"), "playing");
-        assert_eq!(compose(vec![untitled()]), Forwarded { status: "Playing".into(), ..Default::default() });
-        let f = compose(vec![untitled(), input("Bob", "22:22:22:22:22:22", "Song", None, "paused")]);
+        assert_eq!(compose(vec![untitled()], None), Forwarded { status: "Playing".into(), ..Default::default() });
+        let f = compose(vec![untitled(), input("Bob", "22:22:22:22:22:22", "Song", None, "paused")], None);
         assert_eq!((f.status.as_str(), f.title.as_str(), f.artist.as_str()), ("Playing", "Song", "Bob"));
     }
 
     #[test]
+    fn status_is_the_primary_phones() {
+        let (a, b, c) = ("11:11:11:11:11:11", "22:22:22:22:22:22", "33:33:33:33:33:33");
+        let status = |primary: Option<&str>| {
+            let inputs = vec![input("Ann", a, "A", None, "playing"), input("Bob", b, "B", None, "paused")];
+            let f = compose(inputs, primary.map(|p| p.parse().unwrap()));
+            assert_eq!(f.title, "A | B");
+            f.status
+        };
+        assert_eq!(status(Some(b)), "Paused");
+        assert_eq!(status(Some(a)), "Playing");
+        // Not connected, or none chosen: any phone playing counts.
+        assert_eq!(status(Some(c)), "Playing");
+        assert_eq!(status(None), "Playing");
+    }
+
+    #[test]
     fn one_phone() {
-        let f = compose(vec![input("Ann", "11:11:11:11:11:11", "Song", Some("Band"), "paused")]);
+        let f = compose(vec![input("Ann", "11:11:11:11:11:11", "Song", Some("Band"), "paused")], None);
         assert_eq!(f, Forwarded { status: "Paused".into(), title: "Song".into(), artist: "Band".into(), album: "Music".into(), cover: None });
     }
 
@@ -410,10 +425,10 @@ mod tests {
             ..input(name, addr, "Song", None, status)
         };
         let (a, b) = ("11:11:11:11:11:11", "22:22:22:22:22:22");
-        let f = compose(vec![with("Ann", a, "paused", Some("0000001")), with("Bob", b, "playing", Some("0000002"))]);
+        let f = compose(vec![with("Ann", a, "paused", Some("0000001")), with("Bob", b, "playing", Some("0000002"))], None);
         assert_eq!(f.cover.as_deref(), Some("0000002"));
         assert!(metadata(&f).contains_key("bluez:imgHandle"));
-        let f = compose(vec![with("Ann", a, "paused", Some("0000001")), with("Bob", b, "playing", None)]);
+        let f = compose(vec![with("Ann", a, "paused", Some("0000001")), with("Bob", b, "playing", None)], None);
         assert_eq!(f.cover, None);
         assert!(!metadata(&f).contains_key("bluez:imgHandle"));
     }
@@ -426,7 +441,7 @@ mod tests {
             input("ann", "22:22:22:22:22:22", "A2-playing", Some("a2"), "playing"),
             input("ann", "11:11:11:11:11:11", "A1-seeking", Some("a1"), "forward-seek"),
             input("Dan", "55:55:55:55:55:55", "D-stopped", Some("d"), "stopped"),
-        ]);
+        ], None);
         assert_eq!(f.status, "Playing");
         assert_eq!(f.title, "A1-seeking | A2-playing | C-playing | B-paused | D-stopped");
         assert_eq!(f.artist, "a1 | a2 | Cat | b | d");
